@@ -76,6 +76,8 @@ struct wc_entry {
  * im2col matrix of a convolution, gathered while packing instead of materialised. The batch stride sb_b is C*H*W. */
 typedef struct { int C, H, W, kh, kw, sy, sx, pt, pl, oh, ow; } bgat_t;
 
+#define WC_GHOSTS 2048
+
 struct rk_ctx {
 	int      fd;
 	int      mode;
@@ -110,6 +112,13 @@ struct rk_ctx {
 	int      wc_n, wc_cap;
 	size_t   wc_bytes, wc_max;
 	uint64_t wc_clock;
+	int      wc_policy;        /* 1 = scan-resistant admission (default), 0 = plain LRU (RKNPU_WCACHE_POLICY) */
+	struct { uint64_t key, seen; } ghost[WC_GHOSTS];   /* keys recently refused for lack of room */
+	int      src_a, src_b;     /* RK_SRC_*: element types of the next calls' A / x and B / w (rk_set_input_types) */
+	int      check_finite;     /* report non-finite inputs (RK_ERR_NONFINITE) and outputs (stats.out_nonfinite) */
+	int      min_wbanks;       /* RKNPU_MIN_WBANKS */
+	int      split;            /* split calls with too few tasks so all three cores get work (RKNPU_SPLIT) */
+	long     split_min;        /* only calls with at least this many multiply-adds (RKNPU_SPLIT_MIN_MACS) */
 	rk_stats stats;
 	char     err[256];
 };
@@ -180,6 +189,10 @@ rk_ctx *rk_open(const char *dev) {
 	ctx->autoscale = env_int("RKNPU_AUTOSCALE", 2);   /* 0 off, 1 always scan, 2 optimistic (see gemm_front) */
 	ctx->max_buf = (size_t)env_int("RKNPU_MAX_BUF_MB", 512) << 20;
 	ctx->wc_max = (size_t)env_int("RKNPU_WCACHE_MB", 256) << 20;
+	ctx->wc_policy = !(getenv("RKNPU_WCACHE_POLICY") && !strcmp(getenv("RKNPU_WCACHE_POLICY"), "lru"));
+	ctx->split = env_int("RKNPU_SPLIT", 1);
+	ctx->min_wbanks = env_int("RKNPU_MIN_WBANKS", 4);
+	ctx->split_min = env_int("RKNPU_SPLIT_MIN_MACS", 4000000);
 	ctx->lock_fd = -1;
 	if (env_int("RKNPU_LOCK", 1)) {
 		const char *lp = getenv("RKNPU_LOCK_FILE") ? getenv("RKNPU_LOCK_FILE") : "/tmp/rk3588_torch.lock";
@@ -199,9 +212,9 @@ static void buf_free(rk_ctx *ctx, rk_buf *b) {
 }
 
 static void wc_free_entry(rk_ctx *ctx, struct wc_entry *e) {
+	ctx->wc_bytes -= e->buf.size;          /* before buf_free(), which clears the size */
 	buf_free(ctx, &e->buf);
 	free(e->col);
-	ctx->wc_bytes -= e->buf.size;
 	memset(e, 0, sizeof(*e));
 }
 
@@ -244,16 +257,40 @@ static struct wc_entry *wc_find(rk_ctx *ctx, int kind, int prec, const int *d, i
 	return NULL;
 }
 
-/* New (unpacked) entry; evicts least recently used ones to stay under the byte cap. */
-static struct wc_entry *wc_new(rk_ctx *ctx, int kind, int prec, const int *d, int nd, size_t bytes) {
-	if (!ctx->wc_key || ctx->wc_max == 0 || bytes > ctx->wc_max) return NULL;
-	rk_wcache_drop(ctx, ctx->wc_key);            /* stale shapes for this key */
+/*
+ * Make room for `bytes`. Plain LRU is the worst possible policy for a model whose weights don't all fit: a loop that
+ * visits every layer evicts each weight just before it is needed again, so the hit rate is zero. The default policy
+ * is scan resistant: a resident entry may only be evicted for a candidate that has been asked for twice since that
+ * entry was last used. In a cyclic loop every resident is used between two requests of any candidate, so a stable
+ * subset stays cached (hit rate ~ capacity / working set). When the working set really changes, the old entries stop
+ * being used and are replaced on the newcomers' second request. Returns 0 if there is room now.
+ */
+static int wc_make_room(rk_ctx *ctx, size_t bytes) {
+	if (ctx->wc_bytes + bytes <= ctx->wc_max) return 0;
+	if (ctx->wc_policy) {
+		unsigned slot = (unsigned)(ctx->wc_key % WC_GHOSTS);
+		uint64_t prev = ctx->ghost[slot].key == ctx->wc_key ? ctx->ghost[slot].seen : 0;
+		ctx->ghost[slot].key = ctx->wc_key;
+		ctx->ghost[slot].seen = ++ctx->wc_clock;
+		if (!prev) return -1;
+		size_t cold = 0;                       /* bytes of entries unused since the candidate's previous request */
+		for (int i = 0; i < ctx->wc_n; i++) if (ctx->wc[i].last_use < prev) cold += ctx->wc[i].buf.size;
+		if (ctx->wc_bytes - cold + bytes > ctx->wc_max) return -1;
+	}
 	while (ctx->wc_n > 0 && ctx->wc_bytes + bytes > ctx->wc_max) {
 		int lru = 0;
 		for (int i = 1; i < ctx->wc_n; i++) if (ctx->wc[i].last_use < ctx->wc[lru].last_use) lru = i;
 		wc_free_entry(ctx, &ctx->wc[lru]);
 		ctx->wc[lru] = ctx->wc[--ctx->wc_n];
 	}
+	return 0;
+}
+
+/* New (unpacked) entry, if the admission policy lets it in. */
+static struct wc_entry *wc_new(rk_ctx *ctx, int kind, int prec, const int *d, int nd, size_t bytes) {
+	if (!ctx->wc_key || ctx->wc_max == 0 || bytes > ctx->wc_max) return NULL;
+	rk_wcache_drop(ctx, ctx->wc_key);            /* stale shapes for this key */
+	if (wc_make_room(ctx, bytes)) return NULL;
 	if (ctx->wc_n == ctx->wc_cap) {
 		int cap = ctx->wc_cap ? ctx->wc_cap * 2 : 16;
 		struct wc_entry *n = realloc(ctx->wc, cap * sizeof(*n));
@@ -299,6 +336,9 @@ void rk_close(rk_ctx *ctx) {
 }
 
 void rk_set_mode(rk_ctx *ctx, int mode) { ctx->mode = mode; }
+void rk_set_split(rk_ctx *ctx, int on) { ctx->split = on; }
+void rk_set_input_types(rk_ctx *ctx, int a, int b) { ctx->src_a = a; ctx->src_b = b; }
+void rk_set_check_finite(rk_ctx *ctx, int on) { ctx->check_finite = on; }
 void rk_set_threads(rk_ctx *ctx, int t) { ctx->threads = t > 0 ? t : 1; }
 void rk_set_max_m_tile(rk_ctx *ctx, int m) { ctx->max_m = m >= 4 ? m & ~3 : 4; }
 void rk_set_max_buf_mb(rk_ctx *ctx, int mb) { ctx->max_buf = (size_t)(mb > 1 ? mb : 1) << 20; }
@@ -741,6 +781,32 @@ static inline int8_t f32_to_i8(float x) {
 }
 
 /* ------------------------------------------------------------------------------------
+ * Source operands may be fp32, fp16 or bf16 (RK_SRC_*): bf16/fp16 weights and activations are packed straight
+ * from their own bits instead of being widened to a temporary fp32 tensor first. Strides are in elements.
+ * ---------------------------------------------------------------------------------- */
+static inline int src_size(int t) { return t == RK_SRC_F32 ? 4 : 2; }
+static inline const void *eptr(const void *p, int64_t off, int t) {
+	return (const char *)p + off * (int64_t)src_size(t);
+}
+static inline float ld_el(const void *p, int64_t i, int t) {
+	if (t == RK_SRC_F32) return ((const float *)p)[i];
+	if (t == RK_SRC_F16) return (float)((const _Float16 *)p)[i];
+	uint32_t u = (uint32_t)((const uint16_t *)p)[i] << 16;
+	float f;
+	memcpy(&f, &u, 4);
+	return f;
+}
+/* the value's fp32 bits with the sign cleared (for max-abs reductions that must not lose NaN) */
+static inline uint32_t ld_abs(const void *p, int64_t i, int t) {
+	if (t == RK_SRC_F32) return ((const uint32_t *)p)[i] & 0x7fffffffu;
+	if (t == RK_SRC_BF16) return (uint32_t)(((const uint16_t *)p)[i] & 0x7fff) << 16;
+	float f = (float)((const _Float16 *)p)[i];
+	uint32_t u;
+	memcpy(&u, &f, 4);
+	return u & 0x7fffffffu;
+}
+
+/* ------------------------------------------------------------------------------------
  * NEON building blocks for the transposing packers: convert 8 floats to fp16 / bf16 bits,
  * and transpose an 8x8 block of 16-bit values. A transposed operand (dW = dY^T X, row-major B
  * in dX = dY W, NCHW feature maps for convolutions) used to be packed one scalar element at a
@@ -762,6 +828,28 @@ static inline uint16x4_t bf16x4(float32x4_t x) {
 }
 static inline uint16x8_t cvt8_bf16(const float *p, float sc) {
 	return vcombine_u16(bf16x4(vmulq_n_f32(vld1q_f32(p), sc)), bf16x4(vmulq_n_f32(vld1q_f32(p + 4), sc)));
+}
+/* 8 elements of any source type -> 8 fp16 (bf = 0) or bf16 (bf = 1) values, scaled by sc */
+static inline __attribute__((always_inline)) uint16x8_t cvt8_src(const void *p, int64_t off, int t, float sc, int bf) {
+	if (t == RK_SRC_F32) {
+		const float *f = (const float *)p + off;
+		return bf ? cvt8_bf16(f, sc) : cvt8_f16(f, sc);
+	}
+	uint16x8_t u = vld1q_u16((const uint16_t *)p + off);
+	if (sc == 1.f && t == (bf ? RK_SRC_BF16 : RK_SRC_F16)) return u;       /* same format: copy the bits */
+	float32x4_t a, b;
+	if (t == RK_SRC_BF16) {
+		a = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(u), 16));
+		b = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(u), 16));
+	} else {
+		float16x8_t h = vreinterpretq_f16_u16(u);
+		a = vcvt_f32_f16(vget_low_f16(h));
+		b = vcvt_high_f32_f16(h);
+	}
+	a = vmulq_n_f32(a, sc);
+	b = vmulq_n_f32(b, sc);
+	if (bf) return vcombine_u16(bf16x4(a), bf16x4(b));
+	return vreinterpretq_u16_f16(vcombine_f16(vcvt_f16_f32(a), vcvt_f16_f32(b)));
 }
 /* r[i] holds row i (8 lanes); afterwards r[j] holds column j */
 static inline void tr8x8_u16(uint16x8_t r[8]) {
@@ -786,21 +874,70 @@ static inline void tr8x8_u16(uint16x8_t r[8]) {
 #undef T64
 }
 /* rows src[i*sstride .. +8) (i < 8), converted and transposed: dst[j*dstride + i] = cvt(src[i*sstride + j]) */
-static inline void tr8x8_cvt(const float *src, int64_t sstride, uint16_t *dst, size_t dstride, float sc, int bf) {
+static inline void tr8x8_cvt(const void *src, int64_t sstride, uint16_t *dst, size_t dstride, float sc, int bf, int t) {
 	uint16x8_t r[8];
-	for (int i = 0; i < 8; i++) r[i] = bf ? cvt8_bf16(src + i * sstride, sc) : cvt8_f16(src + i * sstride, sc);
+	for (int i = 0; i < 8; i++) r[i] = cvt8_src(src, i * sstride, t, sc, bf);
 	tr8x8_u16(r);
 	for (int j = 0; j < 8; j++) vst1q_u16(dst + j * dstride, r[j]);
 }
+/* n contiguous source elements -> n fp16 / bf16 values */
+static inline void cvt_run(uint16_t *d, const void *s, int64_t off, int n, int t, float sc, int bf) {
+	if (sc == 1.f && t == (bf ? RK_SRC_BF16 : RK_SRC_F16)) { memcpy(d, eptr(s, off, t), (size_t)n * 2); return; }
+	int i = 0;
+	for (; i + 8 <= n; i += 8) vst1q_u16(d + i, cvt8_src(s, off + i, t, sc, bf));
+	for (; i < n; i++) {
+		float v = ld_el(s, off + i, t) * sc;
+		if (bf) d[i] = f32_to_bf16(v);
+		else { _Float16 h = (_Float16)v; memcpy(d + i, &h, 2); }
+	}
+}
+/* largest |bits| of n packed 16-bit values (inf / NaN are the largest patterns) */
+static inline uint16_t blk_hmax(const uint16_t *p, size_t n) {
+	size_t i = 0;
+	uint16x8_t m0 = vdupq_n_u16(0), m1 = vdupq_n_u16(0);
+	const uint16x8_t mask = vdupq_n_u16(0x7fff);
+	for (; i + 16 <= n; i += 16) {
+		m0 = vmaxq_u16(m0, vandq_u16(vld1q_u16(p + i), mask));
+		m1 = vmaxq_u16(m1, vandq_u16(vld1q_u16(p + i + 8), mask));
+	}
+	uint16_t m = vmaxvq_u16(vmaxq_u16(m0, m1));
+	for (; i < n; i++) { uint16_t x = p[i] & 0x7fff; m = x > m ? x : m; }
+	return m;
+}
+/* does any of n floats hold inf or NaN? */
+static inline int blk_nonfinite(const float *p, size_t n) {
+	size_t i = 0;
+	uint32x4_t m0 = vdupq_n_u32(0), m1 = vdupq_n_u32(0);
+	const uint32x4_t mask = vdupq_n_u32(0x7fffffffu);
+	for (; i + 8 <= n; i += 8) {
+		m0 = vmaxq_u32(m0, vandq_u32(vreinterpretq_u32_f32(vld1q_f32(p + i)), mask));
+		m1 = vmaxq_u32(m1, vandq_u32(vreinterpretq_u32_f32(vld1q_f32(p + i + 4)), mask));
+	}
+	uint32_t m = vmaxvq_u32(vmaxq_u32(m0, m1));
+	for (; i < n; i++) { uint32_t u; memcpy(&u, p + i, 4); u &= 0x7fffffffu; m = u > m ? u : m; }
+	return m >= 0x7f800000u;
+}
+static inline void atomic_max_u32(uint32_t *dst, uint32_t v) {
+	uint32_t cur = __atomic_load_n(dst, __ATOMIC_RELAXED);
+	while (v > cur && !__atomic_compare_exchange_n(dst, &cur, v, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
 #else
-#define HAVE_NEON8 0
+#error "librknpu_gemm needs aarch64 NEON"
 #endif
 
+
+typedef void (*pack_fn)(void *arg, int begin, int end);
 
 typedef struct {
 	const dtype_t *dt;
 	int cv;                               /* CV_* input conversion */
-	const float *A, *B;
+	const void *A, *B;                    /* elements of type at / bt (RK_SRC_*) */
+	int at, bt;
+	pack_fn pack_inner;                   /* the packer wrapped by pack_checked_range */
+	uint32_t hmax;                        /* largest packed |16-bit pattern| of the current packing pass */
+	uint32_t out_bad;                     /* a non-finite value was written to C */
+	uint32_t *out_bad_p, *hmax_p;         /* shared by the per-batch views of the job */
+	int check_out;
 	int64_t sa_m, sa_k, sb_k, sb_n;
 	int M, N, K, Mp, Kc, Nc, nk, nn, nblk;
 	void *ap, *bp, *cp;
@@ -829,6 +966,8 @@ typedef struct {
 /* write one converted element of A row m / B column n */
 #define CONV_A(J, x, m) ((J)->cv == CV_I8 ? (x) * (J)->a_row[m] : (x) * (J)->a_scale)
 #define CONV_B(J, x, n) ((J)->cv == CV_I8 ? (x) * (J)->b_col[n] : (x) * (J)->b_scale)
+#define LDA(J, i) ld_el((J)->A, (i), (J)->at)
+#define LDB(J, i) ld_el((J)->B, (i), (J)->bt)
 
 static inline void store_el(int cv, void *base, size_t idx, float v) {
 	if (cv == CV_F16) ((f16 *)base)[idx] = (f16)v;
@@ -839,36 +978,36 @@ static inline void store_el(int cv, void *base, size_t idx, float v) {
 /* A: row-major [Mp][Kc] per K chunk; items are (K chunk, 16-row block) */
 static void pack_a_range(void *v, int b, int e) {
 	job_t *J = v;
-	const int Kc = J->Kc, K = J->K, M = J->M, cv = J->cv;
+	const int Kc = J->Kc, K = J->K, M = J->M, cv = J->cv, at = J->at;
 	for (int it = b; it < e; it++) {
 		int j = it / J->nblk, bk = it % J->nblk;
 		int r0 = bk * 16, r1 = r0 + 16 < J->Mp ? r0 + 16 : J->Mp;
 		int k0 = j * Kc;
 		size_t base = (size_t)j * J->a_chunk;
 		int kend = K - k0 < Kc ? K - k0 : Kc;
-		if (HAVE_NEON8 && J->sa_m == 1 && J->sa_k != 1 && (cv == CV_F16 || cv == CV_BF16) && r1 - r0 == 16 && r1 <= M) {
-#if HAVE_NEON8
+		if (kend < 0) kend = 0;
+		if (J->sa_m == 1 && J->sa_k != 1 && cv != CV_I8 && r1 - r0 == 16 && r1 <= M) {
 			/* transposed source, 8x8 blocks: 8 k-rows of 8 consecutive m -> 8 m-rows of 8 consecutive k */
 			const float sc = cv == CV_F16 ? J->a_scale : 1.f;
 			uint16_t *ap = (uint16_t *)J->ap;
 			int k8 = kend & ~7;
 			for (int k = 0; k < k8; k += 8)
 				for (int m = r0; m < r1; m += 8)
-					tr8x8_cvt(J->A + (int64_t)(k0 + k) * J->sa_k + m, J->sa_k, ap + base + (size_t)m * Kc + k, Kc, sc,
-					          cv == CV_BF16);
+					tr8x8_cvt(eptr(J->A, (int64_t)(k0 + k) * J->sa_k + m, at), J->sa_k, ap + base + (size_t)m * Kc + k, Kc, sc,
+					          cv == CV_BF16, at);
 			for (int m = r0; m < r1; m++) {
-				for (int k = k8; k < kend; k++) store_el(cv, J->ap, base + (size_t)m * Kc + k, CONV_A(J, J->A[m + (int64_t)(k0 + k) * J->sa_k], m));
-				for (int k = kend; k < Kc; k++) ap[base + (size_t)m * Kc + k] = 0;
+				for (int k = k8; k < kend; k++)
+					store_el(cv, J->ap, base + (size_t)m * Kc + k, CONV_A(J, LDA(J, m + (int64_t)(k0 + k) * J->sa_k), m));
+				if (Kc > kend) memset(ap + base + (size_t)m * Kc + kend, 0, (size_t)(Kc - kend) * 2);
 			}
-#endif
 			continue;
 		}
 		if (J->sa_m == 1 && J->sa_k != 1) {
 			/* transposed source: walk k-major so reads are contiguous along m */
 			for (int k = 0; k < Kc; k++) {
-				const float *s = J->A + (int64_t)(k0 + k) * J->sa_k;
+				const int64_t s0 = (int64_t)(k0 + k) * J->sa_k;
 				for (int m = r0; m < r1; m++) {
-					float x = (m < M && k < kend) ? CONV_A(J, s[m], m) : 0.f;
+					float x = (m < M && k < kend) ? CONV_A(J, LDA(J, s0 + m), m) : 0.f;
 					store_el(cv, J->ap, base + (size_t)m * Kc + k, x);
 				}
 			}
@@ -876,24 +1015,19 @@ static void pack_a_range(void *v, int b, int e) {
 		}
 		for (int m = r0; m < r1; m++) {
 			size_t d = base + (size_t)m * Kc;
-			if (m >= M) { for (int k = 0; k < Kc; k++) store_el(cv, J->ap, d + k, 0.f); continue; }
-			const float *s = J->A + (int64_t)m * J->sa_m + (int64_t)k0 * J->sa_k;
-			if (cv == CV_F16 && J->sa_k == 1) {
-				f16 *dd = (f16 *)J->ap + d;
-				const float sc = J->a_scale;
-				for (int k = 0; k < kend; k++) dd[k] = (f16)(s[k] * sc);
-				for (int k = kend; k < Kc; k++) dd[k] = (f16)0;
-			} else if (cv == CV_BF16 && J->sa_k == 1) {
+			if (m >= M) { memset((char *)J->ap + d * (cv == CV_I8 ? 1 : 2), 0, (size_t)Kc * (cv == CV_I8 ? 1 : 2)); continue; }
+			const int64_t s0 = (int64_t)m * J->sa_m + (int64_t)k0 * J->sa_k;
+			if (cv != CV_I8 && J->sa_k == 1) {
 				uint16_t *dd = (uint16_t *)J->ap + d;
-				for (int k = 0; k < kend; k++) dd[k] = f32_to_bf16(s[k]);
-				for (int k = kend; k < Kc; k++) dd[k] = 0;
+				cvt_run(dd, J->A, s0, kend, at, cv == CV_F16 ? J->a_scale : 1.f, cv == CV_BF16);
+				if (Kc > kend) memset(dd + kend, 0, (size_t)(Kc - kend) * 2);
 			} else if (cv == CV_I8 && J->sa_k == 1) {
 				int8_t *dd = (int8_t *)J->ap + d;
 				const float sc = J->a_row[m];
-				for (int k = 0; k < kend; k++) dd[k] = f32_to_i8(s[k] * sc);
+				for (int k = 0; k < kend; k++) dd[k] = f32_to_i8(LDA(J, s0 + k) * sc);
 				for (int k = kend; k < Kc; k++) dd[k] = 0;
 			} else {
-				for (int k = 0; k < kend; k++) store_el(cv, J->ap, d + k, CONV_A(J, s[(int64_t)k * J->sa_k], m));
+				for (int k = 0; k < kend; k++) store_el(cv, J->ap, d + k, CONV_A(J, LDA(J, s0 + (int64_t)k * J->sa_k), m));
 				for (int k = kend; k < Kc; k++) store_el(cv, J->ap, d + k, 0.f);
 			}
 		}
@@ -916,7 +1050,7 @@ static void pack_b_range(void *v, int b, int e) {
 				int k0 = j * Kc + cb * 32;
 				for (int t = 0; t < 32; t++) {
 					int gk = k0 + t;
-					float x = (gn < N && gk < K) ? CONV_B(J, J->B[(int64_t)gk * sb_k + (int64_t)gn * sb_n], gn) : 0.f;
+					float x = (gn < N && gk < K) ? CONV_B(J, LDB(J, (int64_t)gk * sb_k + (int64_t)gn * sb_n), gn) : 0.f;
 					store_el(cv, J->bp, d + t, x);
 				}
 			}
@@ -926,89 +1060,94 @@ static void pack_b_range(void *v, int b, int e) {
 
 /* Typed fast B packers: layout [Nc/G][Kc/32][G][32]; both source orders handled with
  * contiguous reads (row-major B: 32 k-rows x G consecutive n; column-major: 32 consecutive k). */
-#define DEFINE_PACK_B(NAME, T, G, CONV)                                                          \
-static void NAME(void *v, int b, int e) {                                                        \
-	job_t *J = v;                                                                                \
-	const int Kc = J->Kc, Nc = J->Nc, K = J->K, N = J->N;                                        \
-	for (int it = b; it < e; it++) {                                                             \
-		int jc = it / (Nc / G), ng = it % (Nc / G);                                              \
-		int j = jc / J->nn, c = jc % J->nn;                                                      \
-		T *dst = (T *)J->bp + (size_t)jc * J->b_tile + (size_t)ng * G * Kc;                      \
-		int nb = c * Nc + ng * G;                                                                \
-		if (J->sb_n == 1 && J->sb_k != 1 && FAST && nb + G <= N) {                               \
-			/* row-major B: 8 k-rows x 8 n -> 8 n-rows x 8 k (32-element k blocks) */               \
-			for (int cb = 0; cb < Kc / 32; cb++)                                                 \
-				for (int kr = 0; kr < 32; kr += 8) {                                             \
-					int gk = j * Kc + cb * 32 + kr;                                              \
-					for (int nr = 0; nr < G; nr += 8) {                                          \
-						T *d = dst + cb * 32 * G + nr * 32 + kr;                                 \
-						if (gk + 8 <= K) {                                                       \
-							FASTCALL(J->B + (int64_t)gk * J->sb_k + nb + nr, J->sb_k, (uint16_t *)d, 32); \
-						} else {                                                                 \
-							for (int i = 0; i < 8; i++)                                          \
-								for (int t = 0; t < 8; t++)                                      \
-									d[t * 32 + i] = CONV(gk + i < K ? J->B[(int64_t)(gk + i) * J->sb_k + nb + nr + t] : 0.f, nb + nr + t); \
-						}                                                                        \
-					}                                                                            \
-				}                                                                                \
-		} else if (J->sb_n == 1 && J->sb_k != 1) {                                               \
-			for (int cb = 0; cb < Kc / 32; cb++)                                                 \
-				for (int kr = 0; kr < 32; kr++) {                                                \
-					int gk = j * Kc + cb * 32 + kr;                                              \
-					const float *s = J->B + (int64_t)gk * J->sb_k + nb;                          \
-					for (int nr = 0; nr < G; nr++) {                                             \
-						int gn = nb + nr;                                                        \
-						float x = (gk < K && gn < N) ? s[nr] : 0.f;                              \
-						dst[cb * 32 * G + nr * 32 + kr] = CONV(x, gn);                           \
-					}                                                                            \
-				}                                                                                \
-		} else {                                                                                 \
-			for (int nr = 0; nr < G; nr++) {                                                     \
-				int gn = nb + nr;                                                                \
-				const float *s = J->B + (int64_t)gn * J->sb_n;                                   \
-				for (int cb = 0; cb < Kc / 32; cb++) {                                           \
-					T *d = dst + cb * 32 * G + nr * 32;                                          \
-					int k0 = j * Kc + cb * 32;                                                   \
-					if (gn < N && k0 + 32 <= K) {                                                \
-						if (J->sb_k == 1) { for (int t = 0; t < 32; t++) d[t] = CONV(s[k0 + t], gn); } \
-						else { for (int t = 0; t < 32; t++) d[t] = CONV(s[(int64_t)(k0 + t) * J->sb_k], gn); } \
-					} else {                                                                     \
-						for (int t = 0; t < 32; t++) {                                           \
-							int gk = k0 + t;                                                     \
-							float x = (gn < N && gk < K) ? s[(int64_t)gk * J->sb_k] : 0.f;       \
-							d[t] = CONV(x, gn);                                                  \
-						}                                                                        \
-					}                                                                            \
-				}                                                                                \
-			}                                                                                    \
-		}                                                                                        \
-	}                                                                                            \
+static void pack_b16_range(void *v, int b, int e) {
+	job_t *J = v;
+	const int Kc = J->Kc, Nc = J->Nc, K = J->K, N = J->N, bt = J->bt, bf = J->cv == CV_BF16, G = 16;
+	const float sc = bf ? 1.f : J->b_scale;
+	for (int it = b; it < e; it++) {
+		int jc = it / (Nc / G), ng = it % (Nc / G);
+		int j = jc / J->nn, c = jc % J->nn;
+		uint16_t *dst = (uint16_t *)J->bp + (size_t)jc * J->b_tile + (size_t)ng * G * Kc;
+		int nb = c * Nc + ng * G;
+		if (nb >= N || j * Kc >= K) { memset(dst, 0, (size_t)G * Kc * 2); continue; }
+		if (J->sb_n == 1 && J->sb_k != 1 && nb + G <= N) {
+			/* row-major B: 8 k-rows x 8 n -> 8 n-rows x 8 k (32-element k blocks) */
+			for (int cb = 0; cb < Kc / 32; cb++)
+				for (int kr = 0; kr < 32; kr += 8) {
+					int gk = j * Kc + cb * 32 + kr;
+					for (int nr = 0; nr < G; nr += 8) {
+						uint16_t *d = dst + cb * 32 * G + nr * 32 + kr;
+						if (gk + 8 <= K) {
+							tr8x8_cvt(eptr(J->B, (int64_t)gk * J->sb_k + nb + nr, bt), J->sb_k, d, 32, sc, bf, bt);
+						} else {
+							for (int i = 0; i < 8; i++)
+								for (int t = 0; t < 8; t++)
+									store_el(J->cv, d, (size_t)t * 32 + i,
+									         gk + i < K ? LDB(J, (int64_t)(gk + i) * J->sb_k + nb + nr + t) * sc : 0.f);
+						}
+					}
+				}
+		} else if (J->sb_n == 1 && J->sb_k != 1) {
+			for (int cb = 0; cb < Kc / 32; cb++)
+				for (int kr = 0; kr < 32; kr++) {
+					int gk = j * Kc + cb * 32 + kr;
+					const int64_t s0 = (int64_t)gk * J->sb_k + nb;
+					for (int nr = 0; nr < G; nr++) {
+						float x = (gk < K && nb + nr < N) ? LDB(J, s0 + nr) * sc : 0.f;
+						store_el(J->cv, dst, (size_t)cb * 32 * G + nr * 32 + kr, x);
+					}
+				}
+		} else {
+			for (int nr = 0; nr < G; nr++) {
+				int gn = nb + nr;
+				for (int cb = 0; cb < Kc / 32; cb++) {
+					uint16_t *d = dst + cb * 32 * G + nr * 32;
+					int k0 = j * Kc + cb * 32;
+					if (gn >= N || k0 >= K) { memset(d, 0, 64); continue; }
+					const int64_t s0 = (int64_t)gn * J->sb_n + (int64_t)k0 * J->sb_k;
+					int kn = K - k0 < 32 ? K - k0 : 32;
+					if (J->sb_k == 1) cvt_run(d, J->B, s0, kn, bt, sc, bf);
+					else for (int t = 0; t < kn; t++) store_el(J->cv, d, t, LDB(J, s0 + (int64_t)t * J->sb_k) * sc);
+					if (kn < 32) memset(d + kn, 0, (size_t)(32 - kn) * 2);
+				}
+			}
+		}
+	}
 }
-#define CONV_F16(x, n)  ((f16)((x) * J->b_scale))
-#define CONV_BF16(x, n) (f32_to_bf16((x) * J->b_scale))
-#define CONV_I8(x, n)   (f32_to_i8((x) * J->b_col[n]))
-#if HAVE_NEON8
-#define FAST 1
-#define FASTCALL(src, ss, d, ds) tr8x8_cvt((src), (ss), (d), (ds), J->b_scale, 0)
-DEFINE_PACK_B(pack_b_f16_range, f16, 16, CONV_F16)
-#undef FASTCALL
-#define FASTCALL(src, ss, d, ds) tr8x8_cvt((src), (ss), (d), (ds), J->b_scale, 1)
-DEFINE_PACK_B(pack_b_bf16_range, uint16_t, 16, CONV_BF16)
-#undef FASTCALL
-#undef FAST
-#else
-#define FAST 0
-#define FASTCALL(src, ss, d, ds) (void)0
-DEFINE_PACK_B(pack_b_f16_range, f16, 16, CONV_F16)
-DEFINE_PACK_B(pack_b_bf16_range, uint16_t, 16, CONV_BF16)
-#undef FASTCALL
-#undef FAST
-#endif
-#define FAST 0
-#define FASTCALL(src, ss, d, ds) (void)0
-DEFINE_PACK_B(pack_b_i8_range, int8_t, 32, CONV_I8)
-#undef FASTCALL
-#undef FAST
+
+static void pack_b_i8_range(void *v, int b, int e) {
+	job_t *J = v;
+	const int Kc = J->Kc, Nc = J->Nc, K = J->K, N = J->N, G = 32;
+	for (int it = b; it < e; it++) {
+		int jc = it / (Nc / G), ng = it % (Nc / G);
+		int j = jc / J->nn, c = jc % J->nn;
+		int8_t *dst = (int8_t *)J->bp + (size_t)jc * J->b_tile + (size_t)ng * G * Kc;
+		int nb = c * Nc + ng * G;
+		if (J->sb_n == 1 && J->sb_k != 1) {
+			for (int cb = 0; cb < Kc / 32; cb++)
+				for (int kr = 0; kr < 32; kr++) {
+					int gk = j * Kc + cb * 32 + kr;
+					const int64_t s0 = (int64_t)gk * J->sb_k + nb;
+					for (int nr = 0; nr < G; nr++) {
+						int gn = nb + nr;
+						dst[cb * 32 * G + nr * 32 + kr] = (gk < K && gn < N) ? f32_to_i8(LDB(J, s0 + nr) * J->b_col[gn]) : 0;
+					}
+				}
+		} else {
+			for (int nr = 0; nr < G; nr++) {
+				int gn = nb + nr;
+				for (int cb = 0; cb < Kc / 32; cb++) {
+					int8_t *d = dst + cb * 32 * G + nr * 32;
+					int k0 = j * Kc + cb * 32;
+					for (int t = 0; t < 32; t++) {
+						int gk = k0 + t;
+						d[t] = (gn < N && gk < K) ? f32_to_i8(LDB(J, (int64_t)gn * J->sb_n + (int64_t)gk * J->sb_k) * J->b_col[gn]) : 0;
+					}
+				}
+			}
+		}
+	}
+}
 
 /* B gathered from x (J->bg): same packed layout as the generic branch above, any dtype */
 static void pack_b_gather_range(void *v, int b, int e) {
@@ -1025,7 +1164,7 @@ static void pack_b_gather_range(void *v, int b, int e) {
 			const float *plane = NULL;
 			int ky = 0, kx = 0;
 			if (gn < N) {
-				plane = J->B + (size_t)(gn / khw) * g->H * g->W;
+				plane = (const float *)J->B + (size_t)(gn / khw) * g->H * g->W;
 				ky = (gn % khw) / g->kw; kx = gn % g->kw;
 			}
 			for (int cb = 0; cb < Kc / 32; cb++) {
@@ -1059,6 +1198,9 @@ static void unpack_core(void *v, int b, int e);
 static void unpack_range(void *v, int b, int e) {
 	job_t *J = v;
 	unpack_core(v, b, e);
+	if (J->check_out)       /* while the rows are still in the cache, and before a ReLU could hide a -inf */
+		for (int m = b; m < e; m++)
+			if (blk_nonfinite(J->C + (int64_t)m * J->ldc, J->N)) { __atomic_store_n(J->out_bad_p, 1, __ATOMIC_RELAXED); break; }
 	int relu = J->relu && !J->relu_dpu;
 	if (J->bias || relu)
 		for (int m = b; m < e; m++) epi_row(J->C + (int64_t)m * J->ldc, J->N, J->bias, relu);
@@ -1154,25 +1296,30 @@ static inline float bitsf(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static void amax_a_rows(void *v, int b, int e) {
 	job_t *J = v;
 	uint32_t *mx = (uint32_t *)J->amax_part;
-	const int lo = J->row_lo, hi = J->row_hi ? J->row_hi : J->M;
+	const int lo = J->row_lo, hi = J->row_hi ? J->row_hi : J->M, at = J->at;
 	for (int it = b; it < e; it++) {
 		int m0 = lo + it * 64, m1 = m0 + 64 < hi ? m0 + 64 : hi;
 		if (J->sa_k == 1) {
 			for (int m = m0; m < m1; m++) {
-				const uint32_t *s = (const uint32_t *)(J->A + (int64_t)m * J->sa_m);
+				const void *s = eptr(J->A, (int64_t)m * J->sa_m, at);
 				uint32_t x = 0;
-				for (int k = 0; k < J->K; k++) { uint32_t a = s[k] & 0x7fffffffu; x = a > x ? a : x; }
+				if (at == RK_SRC_F32) {
+					const uint32_t *su = s;
+					for (int k = 0; k < J->K; k++) { uint32_t a = su[k] & 0x7fffffffu; x = a > x ? a : x; }
+				} else {
+					for (int k = 0; k < J->K; k++) { uint32_t a = ld_abs(s, k, at); x = a > x ? a : x; }
+				}
 				mx[m] = x;
 			}
 		} else {
 			for (int m = m0; m < m1; m++) mx[m] = 0;
 			for (int k = 0; k < J->K; k++) {
-				const float *s = J->A + (int64_t)k * J->sa_k;
-				if (J->sa_m == 1) {
-					const uint32_t *su = (const uint32_t *)s;
+				const void *s = eptr(J->A, (int64_t)k * J->sa_k, at);
+				if (J->sa_m == 1 && at == RK_SRC_F32) {
+					const uint32_t *su = s;
 					for (int m = m0; m < m1; m++) { uint32_t a = su[m] & 0x7fffffffu; mx[m] = a > mx[m] ? a : mx[m]; }
 				} else {
-					for (int m = m0; m < m1; m++) { uint32_t a = absbits(s[(int64_t)m * J->sa_m]); mx[m] = a > mx[m] ? a : mx[m]; }
+					for (int m = m0; m < m1; m++) { uint32_t a = ld_abs(s, (int64_t)m * J->sa_m, at); mx[m] = a > mx[m] ? a : mx[m]; }
 				}
 			}
 		}
@@ -1183,6 +1330,7 @@ static void amax_a_rows(void *v, int b, int e) {
 static void amax_b_cols(void *v, int b, int e) {
 	job_t *J = v;
 	uint32_t *mx = (uint32_t *)J->amax_part;
+	const int bt = J->bt;
 	for (int it = b; it < e; it++) {
 		int n0 = it * 64, n1 = n0 + 64 < J->N ? n0 + 64 : J->N;
 		if (J->bg) {   /* column (c, ky, kx): bounded by the max of channel c's whole plane */
@@ -1193,7 +1341,7 @@ static void amax_b_cols(void *v, int b, int e) {
 			for (int n = n0; n < n1; n++) {
 				if (n / khw != last) {
 					last = n / khw;
-					const uint32_t *s = (const uint32_t *)(J->B + (size_t)last * hw);
+					const uint32_t *s = (const uint32_t *)J->B + (size_t)last * hw;
 					m = 0;
 					for (size_t i = 0; i < hw; i++) { uint32_t a = s[i] & 0x7fffffffu; m = a > m ? a : m; }
 				}
@@ -1201,20 +1349,25 @@ static void amax_b_cols(void *v, int b, int e) {
 			}
 		} else if (J->sb_k == 1) {
 			for (int n = n0; n < n1; n++) {
-				const uint32_t *s = (const uint32_t *)(J->B + (int64_t)n * J->sb_n);
+				const void *s = eptr(J->B, (int64_t)n * J->sb_n, bt);
 				uint32_t x = 0;
-				for (int k = 0; k < J->K; k++) { uint32_t a = s[k] & 0x7fffffffu; x = a > x ? a : x; }
+				if (bt == RK_SRC_F32) {
+					const uint32_t *su = s;
+					for (int k = 0; k < J->K; k++) { uint32_t a = su[k] & 0x7fffffffu; x = a > x ? a : x; }
+				} else {
+					for (int k = 0; k < J->K; k++) { uint32_t a = ld_abs(s, k, bt); x = a > x ? a : x; }
+				}
 				mx[n] = x;
 			}
 		} else {
 			for (int n = n0; n < n1; n++) mx[n] = 0;
 			for (int k = 0; k < J->K; k++) {
-				const float *s = J->B + (int64_t)k * J->sb_k;
-				if (J->sb_n == 1) {
-					const uint32_t *su = (const uint32_t *)s;
+				const void *s = eptr(J->B, (int64_t)k * J->sb_k, bt);
+				if (J->sb_n == 1 && bt == RK_SRC_F32) {
+					const uint32_t *su = s;
 					for (int n = n0; n < n1; n++) { uint32_t a = su[n] & 0x7fffffffu; mx[n] = a > mx[n] ? a : mx[n]; }
 				} else {
-					for (int n = n0; n < n1; n++) { uint32_t a = absbits(s[(int64_t)n * J->sb_n]); mx[n] = a > mx[n] ? a : mx[n]; }
+					for (int n = n0; n < n1; n++) { uint32_t a = ld_abs(s, (int64_t)n * J->sb_n, bt); mx[n] = a > mx[n] ? a : mx[n]; }
 				}
 			}
 		}
@@ -1240,8 +1393,8 @@ static void job_at_batch(const job_t *J, job_t *L, int bb) {
 	*L = *J;
 	if (bb == 0) return;
 	int ib = J->dt ? J->dt->in_bytes : 2, ob = J->dt ? J->dt->out_bytes : 4;
-	if (L->A) L->A += bb * J->sa_b;
-	if (L->B) L->B += bb * J->sb_b;
+	if (L->A) L->A = eptr(L->A, bb * J->sa_b, J->at);
+	if (L->B) L->B = eptr(L->B, bb * J->sb_b, J->bt);
 	if (L->C) L->C += bb * J->sc_b;
 	if (L->ap) L->ap = (char *)L->ap + (size_t)bb * J->a_bat * ib;
 	if (L->bp) L->bp = (char *)L->bp + (size_t)bb * J->b_bat * ib;
@@ -1278,37 +1431,37 @@ static void amax_a_rows(void *v, int b, int e);
 static void amax_b_cols(void *v, int b, int e);
 static float pow2_scale(float amax);
 
-/* max |h| (as fp16 bits, sign cleared) over packed fp16 data; items are 64K-element blocks */
-typedef struct { const uint16_t *p; size_t n; uint16_t *part; } hmax_job;
-static void hmax_range(void *v, int b, int e) {
-	hmax_job *H = v;
+/*
+ * Packing records the largest 16-bit pattern it produced, one block at a time while the block is still in the L1/L2
+ * cache. That one number serves the optimistic fp16 range check and the non-finite input check (inf / NaN, or an
+ * overflow, are the largest patterns), so neither needs a pass of its own over the operand.
+ */
+static void pack_checked_a(void *v, int b, int e) {
+	job_t *J = v;
 	for (int it = b; it < e; it++) {
-		size_t i0 = (size_t)it * 65536, i1 = i0 + 65536 < H->n ? i0 + 65536 : H->n, i = i0;
-		uint16_t m = 0;
-#if HAVE_NEON8
-		uint16x8_t mv = vdupq_n_u16(0);
-		const uint16x8_t mask = vdupq_n_u16(0x7fff);
-		for (; i + 8 <= i1; i += 8) mv = vmaxq_u16(mv, vandq_u16(vld1q_u16(H->p + i), mask));
-		m = vmaxvq_u16(mv);
-#endif
-		for (; i < i1; i++) { uint16_t x = H->p[i] & 0x7fff; m = x > m ? x : m; }
-		H->part[it] = m;
+		J->pack_inner(J, it, it + 1);
+		int j = it / J->nblk, bk = it % J->nblk;
+		int r0 = bk * 16, r1 = r0 + 16 < J->Mp ? r0 + 16 : J->Mp;
+		atomic_max_u32(J->hmax_p, blk_hmax((const uint16_t *)J->ap + (size_t)j * J->a_chunk + (size_t)r0 * J->Kc,
+		                                   (size_t)(r1 - r0) * J->Kc));
 	}
 }
-static uint16_t hmax_par(rk_ctx *ctx, const void *p, size_t n) {
-	int items = (int)((n + 65535) / 65536);
-	uint16_t *part = (uint16_t *)scratch(ctx, 0, (size_t)items);
-	if (!part) return 0x7c00;
-	hmax_job H = { p, n, part };
-	parallel_for(ctx, items, 1, hmax_range, &H);
-	uint16_t m = 0;
-	for (int i = 0; i < items; i++) m = part[i] > m ? part[i] : m;
-	return m;
+static void pack_checked_b(void *v, int b, int e) {
+	job_t *J = v;
+	const int G = J->dt->kgroup;
+	for (int it = b; it < e; it++) {
+		J->pack_inner(J, it, it + 1);
+		int jc = it / (J->Nc / G), ng = it % (J->Nc / G);
+		atomic_max_u32(J->hmax_p, blk_hmax((const uint16_t *)J->bp + (size_t)jc * J->b_tile + (size_t)ng * G * J->Kc,
+		                                   (size_t)G * J->Kc));
+	}
 }
+static inline int packed_nonfinite(int cv, uint32_t hmax) { return hmax >= (cv == CV_BF16 ? 0x7f80u : 0x7c00u); }
+
 /* Packed at scale 1, is the operand comfortably inside fp16 (no overflow, largest value >= 2^-10 so the
  * rounding error of the large values dwarfs what subnormals lose)? 0x1400 = 2^-10, 0x7c00 = inf.
  * A maximum of 0 is not "ok": everything may have underflowed (an all-zero operand costs one scan). */
-static inline int f16_range_ok(uint16_t hmax) { return hmax >= 0x1400 && hmax < 0x7c00; }
+static inline int f16_range_ok(uint32_t hmax) { return hmax >= 0x1400 && hmax < 0x7c00; }
 
 /* ------------------------------------------------------------------------------------
  * Engine: one tiled, chained, multi-core NPU matmul (or a batch of same-shape ones)
@@ -1333,112 +1486,195 @@ static void *sub_thread_main(void *v) {
 	return NULL;
 }
 
-/* Tile layout for a K split into nk chunks: the same rules as gemm_engine's relayout (kept in sync). */
-typedef struct { int Kc, Nc, nn, Mt, nm, weights_fit; } layout_t;
-static int plan_layout(rk_ctx *ctx, const dtype_t *dt, int M, int N, int K, int nk, layout_t *L) {
+/* Tile layout of one GEMM with K split into nk chunks. */
+typedef struct { int Kc, Nc, nn, nk, Mp, Mt, nm, dbanks, wbanks, weights_fit; } layout_t;
+typedef struct {
+	int nn;         /* N chunks: 0 = as few as max_n allows */
+	int ntot;       /* padded kernel count that nn chunks must cover exactly (0 = N rounded to the kernel group) */
+	int m_parts;    /* the number of M tiles must be a multiple of this */
+	int Kc;         /* fixed K chunk (weights already packed for it), 0 = choose */
+} lreq_t;
+
+static int plan_layout(rk_ctx *ctx, const dtype_t *dt, int M, int N, int K, int nk, const lreq_t *q, layout_t *L) {
 	const int ib = dt->in_bytes, G = dt->kgroup;
-	int Kp = round_up(K, 32);
-	int Kc = round_up(ceil_div(Kp, nk), 32);
-	int Np = round_up(N, G);
-	int nn = ceil_div(Np, ctx->max_n);
-	int Nc = round_up(ceil_div(Np, nn), G);
-	int Mp = round_up(M, 4);
+	int Kc = q->Kc ? q->Kc : round_up(ceil_div(round_up(K, 32), nk), 32);
+	int ntot = q->ntot ? q->ntot : round_up(N, G);
+	int nn = q->nn ? q->nn : ceil_div(ntot, ctx->max_n);
+	int Nc = round_up(ceil_div(ntot, nn), G);
+	const int Mp0 = round_up(M, 4), parts = q->m_parts > 1 ? q->m_parts : 1;
+	int cap_dbanks = CBUF_BANKS;
 	for (;;) {
+		/* weight banks: at least one kernel group, and (like librknnrt) up to 4 banks or
+		 * whatever holds all weights; leaving a single bank for streamed weights hangs the CNA */
 		int wbanks_min = ceil_div(G * Kc * ib, CBUF_BANK_SIZE);
 		int wall = ceil_div(Kc * ib * Nc, CBUF_BANK_SIZE);
-		int wfloor = env_int("RKNPU_MIN_WBANKS", 4);
+		int wfloor = ctx->min_wbanks;
 		if (wall < wfloor) wfloor = wall;
 		if (wbanks_min < wfloor) wbanks_min = wfloor;
 		int dbanks_max = CBUF_BANKS - wbanks_min;
+		if (dbanks_max > cap_dbanks) dbanks_max = cap_dbanks;
 		if (dbanks_max < 1) return -1;
+		/* rows per task: (rows + 1) must fit in the data banks so the CNA can preload rows + 1 */
 		int Mt = (int)((dbanks_max * (long)CBUF_BANK_SIZE) / (Kc * ib)) - 1;
 		Mt &= ~3;
 		if (Mt > ctx->max_m) Mt = ctx->max_m & ~3;
-		if (Mt > Mp) Mt = Mp;
+		if (Mt > Mp0) Mt = Mp0;
 		if (Mt < 4) return -1;
-		int nm = ceil_div(Mp, Mt);
-		Mt = round_up(ceil_div(Mp, nm), 4);
+		int nm = ceil_div(Mp0, Mt);
+		if (nm % parts) {
+			nm = round_up(nm, parts);
+			if (nm > Mp0 / 4) return -1;
+		}
+		Mt = round_up(ceil_div(Mp0, nm), 4);    /* rebalance */
+		nm = ceil_div(Mp0, Mt);
+		if (nm % parts) return -1;
 		int dbanks = ceil_div((Mt + 1) * Kc * ib, CBUF_BANK_SIZE);
 		int wbanks = CBUF_BANKS - dbanks;
 		int wf = (long)Kc * ib * Nc <= (long)wbanks * CBUF_BANK_SIZE;
-		if (!wf && Kc % 512) { Kc = round_up(Kc, 512); continue; }
-		L->Kc = Kc; L->Nc = Nc; L->nn = nn; L->Mt = Mt; L->nm = nm; L->weights_fit = wf;
+		/* Streamed weights (more than fit beside the data banks) hang the CNA for some K chunk
+		 * sizes (e.g. 2016, 3008, 4000 with N = 64) and work for multiples of 512: pad the
+		 * chunk with zeros in that case. A chunk that is already fixed by cached weights can't be
+		 * padded, so keep the weights resident with shorter row tiles instead. */
+		if (!wf && Kc % 512) {
+			if (!q->Kc) { Kc = round_up(Kc, 512); continue; }
+			if (wall >= CBUF_BANKS || cap_dbanks <= CBUF_BANKS - wall) return -1;
+			cap_dbanks = CBUF_BANKS - wall;
+			continue;
+		}
+		*L = (layout_t){ .Kc = Kc, .Nc = Nc, .nn = nn, .nk = nk, .Mp = Mt * nm, .Mt = Mt, .nm = nm,
+		                 .dbanks = dbanks, .wbanks = wbanks, .weights_fit = wf };
 		return 0;
 	}
 }
 
+/* Model of one layout's time: NPU = max(MACs / peak, DRAM bytes / bandwidth), plus per-task overhead and the CPU
+ * reduction of the K chunks' partial sums. `share` is the fraction of the 3-core MAC rate the tasks can use. */
+static double layout_cost(rk_ctx *ctx, const dtype_t *dt, int M, int N, int K, const layout_t *L, double share) {
+	const int ib = dt->in_bytes, ob = dt->out_bytes;
+	const double peak = ctx->plan_peak_gmacs * 1e9 * (ctx->mode == 2 ? 1.0 : 1.0 / 2.2);
+	const double bw = ctx->plan_npu_gbs * 1e9, cbw = ctx->plan_cpu_gbs * 1e9;
+	double tasks = (double)L->nm * L->nk * L->nn;
+	double wbytes = L->weights_fit ? (double)L->nk * L->nn * L->Nc * L->Kc * ib : tasks * L->Nc * L->Kc * ib;
+	double bytes = tasks * ((double)L->Mt * L->Kc * ib + (double)L->Mt * L->Nc * ob) + wbytes;
+	double macs = (double)M * N * K;
+	double tm = macs / (peak * share), tb = bytes / bw;
+	return (tm > tb ? tm : tb) + tasks * 5e-6 + (L->nk > 1 ? (double)(L->nk - 1) * M * N * ob / cbw : 0.0);
+}
+
 /* Pick the number of K chunks. More chunks mean taller M tiles (the data banks hold Mt rows of Kc), so the
  * streamed weights are re-read fewer times, but the fp32 partial results of every chunk are written by the NPU
- * and summed on the CPU. Model: NPU time = max(MACs / peak, DRAM bytes / bandwidth), plus the CPU reduction.
+ * and summed on the CPU.
  * Measured on the board: a 4096x4096x1024 GEMM goes from 61 ms to 31 ms of NPU time with 2 chunks (147 tasks
  * each streaming 8 MB of weights -> 69), while 2048^3, compute-bound already, gains nothing. */
-static int plan_nk(rk_ctx *ctx, const dtype_t *dt, int M, int N, int K, int nb) {
+static int plan_nk(rk_ctx *ctx, const dtype_t *dt, int M, int N, int K, int nb, int ntot) {
 	int Kp = round_up(K, 32);
 	int nk0 = ceil_div(Kp, ctx->max_k);
 	/* only with 32-bit partials (fp32 / int32 out): fp16 partial sums would lose precision */
 	if (!ctx->kplan || nb > 1 || dt->out_bytes != 4) return nk0;
-	const double peak = ctx->plan_peak_gmacs * 1e9 * (ctx->mode == 2 ? 1.0 : 1.0 / 2.2);
-	const double bw = ctx->plan_npu_gbs * 1e9, cbw = ctx->plan_cpu_gbs * 1e9;
-	const int ib = dt->in_bytes, ob = dt->out_bytes;
+	const lreq_t q = { .ntot = ntot };
 	double best = 1e30;
 	int best_nk = nk0;
 	for (int nk = nk0; nk <= nk0 * 16; nk *= 2) {
 		layout_t L;
 		if (round_up(ceil_div(Kp, nk), 32) < 256 && nk > nk0) break;
-		if (plan_layout(ctx, dt, M, N, K, nk, &L)) continue;
-		double tasks = (double)L.nm * nk * L.nn;
-		double wbytes = L.weights_fit ? (double)nk * L.nn * L.Nc * L.Kc * ib : tasks * L.Nc * L.Kc * ib;
-		double bytes = tasks * ((double)L.Mt * L.Kc * ib + (double)L.Mt * L.Nc * ob) + wbytes;
-		double macs = (double)M * N * K;
-		double t = (macs / peak > bytes / bw ? macs / peak : bytes / bw) + tasks * 5e-6
-		         + (nk > 1 ? (double)(nk - 1) * M * N * ob / cbw : 0.0);
+		if (plan_layout(ctx, dt, M, N, K, nk, &q, &L)) continue;
+		double t = layout_cost(ctx, dt, M, N, K, &L, 1.0);
 		if (t < best * 0.97) { best = t; best_nk = nk; }
 	}
 	return best_nk;
+}
+
+/*
+ * The driver only spreads a job over the three cores when it has at least three tasks, each core taking a contiguous
+ * third of them. A GEMM with a small M (batch-32 inference, a decoding step) or a small output fits in one or two
+ * tasks and used one core; 4 or 5 tasks leave the cores unevenly loaded. Re-tile such calls: split N (each core
+ * re-reads A) or M (each core re-reads the weights), whichever adds less DRAM traffic. `base` is replaced when a
+ * split is possible. cached_ntot != 0: the weights are already packed for base->nn chunks of base->Nc kernels.
+ */
+static void split_for_cores(rk_ctx *ctx, const dtype_t *dt, int M, int N, int K, int nb, const lreq_t *bq,
+                            layout_t *base) {
+	const int T = base->nm * base->nk * base->nn * nb;
+	if (!ctx->split || ctx->mode != 2 || ctx->pipeline > 1 || T % 3 == 0 || T >= 12) return;
+	if ((double)M * N * K * nb < (double)ctx->split_min) return;
+	const int G = dt->kgroup, ib = dt->in_bytes;
+	layout_t byN, byM;
+	double extraN = 1e30, extraM = 1e30;
+	{   /* three times as many N chunks */
+		lreq_t q = *bq;
+		q.nn = base->nn * 3;
+		int ntot = bq->ntot ? base->nn * base->Nc : round_up(N, G);
+		int Nc = round_up(ceil_div(ntot, q.nn), G);
+		int ok = bq->Kc ? (base->Nc % 3 == 0 && (base->Nc / 3) % G == 0)         /* same packed bytes */
+		                : (q.nn * Nc - ntot <= ntot / 8);                        /* little padding */
+		if (ok && (q.nn - 1) * Nc < N) {
+			q.ntot = bq->Kc ? ntot : q.nn * Nc;
+			if (!plan_layout(ctx, dt, M, N, K, base->nk, &q, &byN) &&
+			    (!bq->ntot || bq->Kc || 1) && byN.Kc == base->Kc)
+				extraN = 2.0 * M * K * ib * nb;
+		}
+	}
+	if (M >= 12) {   /* a multiple of three M tiles */
+		lreq_t q = *bq;
+		q.m_parts = 3;
+		if (!plan_layout(ctx, dt, M, N, K, base->nk, &q, &byM) && byM.Kc == base->Kc &&
+		    byM.Mp - round_up(M, 4) <= round_up(M, 4) / 4) {
+			const double w = (double)base->nn * base->Nc * base->Kc * base->nk * ib * nb;
+			extraM = byM.weights_fit ? 2.0 * w : (byM.nm - base->nm) * w;
+		}
+	}
+	if (extraN < 1e30 && extraN <= extraM) *base = byN;
+	else if (extraM < 1e30) *base = byM;
 }
 
 static int gemm_engine(rk_ctx *ctx, job_t *J) {
 	const dtype_t *dt = J->dt;
 	const int ib = dt->in_bytes, ob = dt->out_bytes, G = dt->kgroup;
 	const int M = J->M, N = J->N, K = J->K;
+	const int nbatch = J->batch > 1 ? J->batch : 1;
+	const uint32_t dflags = MEM_FLAG_400 | RKNPU_MEM_CACHEABLE | RKNPU_MEM_NON_CONTIGUOUS;
 
-	int Kp = round_up(K, 32);
-	int nk = J->accumulate ? ceil_div(Kp, ctx->max_k) : plan_nk(ctx, dt, M, N, K, J->batch);
-	int Kc = round_up(ceil_div(Kp, nk), 32);
-	int Np = round_up(N, G);
-	int nn = ceil_div(Np, ctx->max_n);
-	int Nc = round_up(ceil_div(Np, nn), G);
-	int Mp0 = round_up(M, 4), Mp;
-relayout:
-	Mp = Mp0;
-	/* weight banks: at least one kernel group, and (like librknnrt) up to 4 banks or
-	 * whatever holds all weights; leaving a single bank for streamed weights hangs the CNA */
-	int wbanks_min = ceil_div(G * Kc * ib, CBUF_BANK_SIZE);
-	int wall = ceil_div(Kc * ib * Nc, CBUF_BANK_SIZE);
-	int wfloor = env_int("RKNPU_MIN_WBANKS", 4);
-	if (wall < wfloor) wfloor = wall;
-	if (wbanks_min < wfloor) wbanks_min = wfloor;
-	int dbanks_max = CBUF_BANKS - wbanks_min;
-	if (dbanks_max < 1) { set_err(ctx, "K chunk %d too large for CBUF", Kc); return -1; }
-	/* rows per task: (rows + 1) must fit in the data banks so the CNA can preload rows + 1 */
-	int Mt = (int)((dbanks_max * (long)CBUF_BANK_SIZE) / (Kc * ib)) - 1;
-	Mt &= ~3;
-	if (Mt > ctx->max_m) Mt = ctx->max_m & ~3;
-	if (Mt > Mp) Mt = Mp;
-	if (Mt < 4) { set_err(ctx, "K chunk %d leaves no room for 4 rows", Kc); return -1; }
-	int nm = ceil_div(Mp, Mt);
-	Mt = round_up(ceil_div(Mp, nm), 4);   /* rebalance */
-	Mp = Mt * nm;
-	int dbanks = ceil_div((Mt + 1) * Kc * ib, CBUF_BANK_SIZE);
-	int wbanks = CBUF_BANKS - dbanks;
-	int weights_fit = (long)Kc * ib * Nc <= (long)wbanks * CBUF_BANK_SIZE;
-	/* Streamed weights (more than fit beside the data banks) hang the CNA for some K chunk
-	 * sizes (e.g. 2016, 3008, 4000 with N = 64) and work for multiples of 512: pad the
-	 * chunk with zeros in that case. */
-	if (!weights_fit && Kc % 512) {
-		Kc = round_up(Kc, 512);
-		goto relayout;
+	struct wc_entry *wc = J->wc;
+	/* Cached weights use a kernel count padded to a multiple of three groups, so that later calls with another M
+	 * can still spread the work over three cores without repacking. */
+	int ntot = 0;
+	if (wc && N >= 384) ntot = round_up(round_up(N, G), 3 * G);
+
+	layout_t L;
+	lreq_t q = { .ntot = ntot };
+	int have = 0;
+	if (wc && wc->packed) {
+		/* Reuse the layout the weights were packed for. M changes from call to call (sequence lengths, batch sizes),
+		 * and planning afresh would pick another K split and silently repack the weights every time. */
+		lreq_t cq = { .Kc = wc->layout[0], .nn = wc->layout[3], .ntot = wc->layout[1] * wc->layout[3] };
+		if (!plan_layout(ctx, dt, M, N, K, wc->layout[2], &cq, &L)) {
+			have = 1;
+			q = cq;
+			if (!J->accumulate && nbatch == 1) {   /* unless that layout would be much slower for this M */
+				int nk2 = plan_nk(ctx, dt, M, N, K, J->batch, ntot);
+				layout_t L2;
+				lreq_t q2 = { .ntot = ntot };
+				if (nk2 != L.nk && !plan_layout(ctx, dt, M, N, K, nk2, &q2, &L2) &&
+				    layout_cost(ctx, dt, M, N, K, &L, 1.0) > 2.0 * layout_cost(ctx, dt, M, N, K, &L2, 1.0)) {
+					have = 0;
+					q = q2;
+				}
+			}
+		}
+		if (!have) {   /* repack under the same key for a better (or feasible) layout */
+			wc->packed = 0;
+		}
 	}
+	if (!have) {
+		int nk = J->accumulate ? ceil_div(round_up(K, 32), ctx->max_k) : plan_nk(ctx, dt, M, N, K, J->batch, ntot);
+		if (plan_layout(ctx, dt, M, N, K, nk, &q, &L)) {
+			set_err(ctx, "no NPU tiling for %d x %d x %d (K split %d)", M, K, N, nk);
+			return RK_ERR_UNSUPPORTED;
+		}
+	}
+	split_for_cores(ctx, dt, M, N, K, nbatch, &q, &L);
+
+	const int nk = L.nk, Kc = L.Kc, Nc = L.Nc, nn = L.nn, Mt = L.Mt, nm = L.nm, Mp = L.Mp;
+	const int dbanks = L.dbanks, wbanks = L.wbanks, weights_fit = L.weights_fit;
 	int T = nm * nk * nn;                     /* tasks per batch element */
 	int nb = J->batch > 1 ? J->batch : 1;
 	int TT = T * nb;
@@ -1448,11 +1684,13 @@ relayout:
 	size_t a_chunk = (size_t)Mp * Kc, b_tile = (size_t)Nc * Kc, c_tile = (size_t)Mp * Nc;
 	J->a_bat = a_chunk * nk; J->b_bat = b_tile * nk * nn; J->c_bat = c_tile * nk * nn;
 	size_t a_bytes = J->a_bat * nb * ib, b_bytes = J->b_bat * nb * ib, c_bytes = J->c_bat * nb * ob;
-	uint32_t dflags = MEM_FLAG_400 | RKNPU_MEM_CACHEABLE | RKNPU_MEM_NON_CONTIGUOUS;
-	struct wc_entry *wc = J->wc;
-	if (wc && wc->packed && (wc->layout[0] != Kc || wc->layout[1] != Nc || wc->layout[2] != nk || wc->layout[3] != nn))
-		wc = NULL;   /* packed for another tiling: don't use */
-	if (wc && !wc->packed) wc = wc_alloc(ctx, wc, b_bytes);
+	if (wc && !wc->packed) {
+		if (wc->buf.ptr && wc->buf.size >= b_bytes) {}        /* repacking in place */
+		else {
+			if (wc->buf.ptr) { ctx->wc_bytes -= wc->buf.size; buf_free(ctx, &wc->buf); }
+			wc = wc_alloc(ctx, wc, b_bytes);
+		}
+	}
 	if (buf_ensure(ctx, &ctx->a, a_bytes, dflags) ||
 	    (!wc && buf_ensure(ctx, &ctx->b, b_bytes, dflags)) ||
 	    buf_ensure(ctx, &ctx->c, c_bytes, dflags) ||
@@ -1482,16 +1720,24 @@ relayout:
 		if (W < 2) { W = 1; wtiles = nm; }
 	}
 	ctx->stats.waves = W;
+	J->hmax_p = &J->hmax;
+	J->out_bad_p = &J->out_bad;
+	J->check_out = ctx->check_finite;
+	J->out_bad = 0;
+	const int checked = J->cv != CV_I8;      /* int8 front end scans its operands for the quantization scales */
 
 	double t0 = now_us();
 	if (J->A && W == 1) {
-		pfor_batched(ctx, J, nk * J->nblk, 4, pack_a_range);
-		if (J->opt_a && !f16_range_ok(hmax_par(ctx, J->ap, J->a_bat * nb))) {
-			/* outside the comfortable fp16 range at scale 1: scan the fp32 source, scale, pack again
+		J->pack_inner = pack_a_range;
+		J->hmax = 0;
+		pfor_batched(ctx, J, nk * J->nblk, 4, checked ? pack_checked_a : pack_a_range);
+		if (checked && (J->opt_a ? !f16_range_ok(J->hmax) : ctx->check_finite && packed_nonfinite(J->cv, J->hmax))) {
+			/* outside the comfortable fp16 range at scale 1 (or inf / NaN): scan the source, scale, pack again
 			 * (unless it really is all zeros) */
 			float amax = amax_all(ctx, J, M, amax_a_rows);
 			J->amax_part = NULL;
-			if (amax != 0.f) {
+			if (ctx->check_finite && !isfinite(amax)) goto nonfinite;
+			if (J->opt_a && amax != 0.f) {
 				J->a_scale = pow2_scale(amax);
 				pfor_batched(ctx, J, nk * J->nblk, 4, pack_a_range);
 			}
@@ -1500,14 +1746,19 @@ relayout:
 	if (pack_b) {
 		range_fn pb = pack_b_range;
 		if (J->bg) pb = pack_b_gather_range;
-		else if (J->cv == CV_F16 && G == 16) pb = pack_b_f16_range;
-		else if (J->cv == CV_BF16 && G == 16) pb = pack_b_bf16_range;
+		else if (J->cv != CV_I8 && G == 16) pb = pack_b16_range;
 		else if (J->cv == CV_I8 && G == 32) pb = pack_b_i8_range;
-		pfor_batched(ctx, J, nk * nn * (Nc / G), 1, pb);
-		if (J->opt_b && !f16_range_ok(hmax_par(ctx, J->bp, J->b_bat * nb))) {
+		J->pack_inner = pb;
+		J->hmax = 0;
+		pfor_batched(ctx, J, nk * nn * (Nc / G), 1, checked ? pack_checked_b : pb);
+		if (checked && (J->opt_b ? !f16_range_ok(J->hmax) : ctx->check_finite && packed_nonfinite(J->cv, J->hmax))) {
 			float amax = amax_all(ctx, J, N, amax_b_cols);
 			J->amax_part = NULL;
-			if (amax != 0.f) {
+			if (ctx->check_finite && !isfinite(amax)) {
+				if (wc) rk_wcache_drop(ctx, wc->key);
+				goto nonfinite;
+			}
+			if (J->opt_b && amax != 0.f) {
 				J->b_scale = pow2_scale(amax);
 				pfor_batched(ctx, J, nk * nn * (Nc / G), 1, pb);
 			}
@@ -1599,6 +1850,7 @@ relayout:
 			t0 = now_us();
 			pfor_batched(ctx, J, M, 64, unpack_range);
 			ctx->stats.unpack_us += now_us() - t0;
+			if (J->out_bad) ctx->stats.out_nonfinite = 1;
 		}
 		return 0;
 	}
@@ -1616,24 +1868,28 @@ relayout:
 			int b0 = r0 / 16, nbk = ceil_div(r1, 16) - b0;
 			t0 = now_us();
 			float sc_save = J->a_scale;
-			for (int j = 0; j < nk; j++) parallel_for_off(ctx, j * J->nblk + b0, nbk, 4, pack_a_range, J);
-			if (J->opt_a) {
-				uint16_t hm = 0;
-				for (int j = 0; j < nk; j++) {
-					uint16_t h = hmax_par(ctx, (const uint16_t *)J->ap + (size_t)j * a_chunk + (size_t)r0 * Kc,
-					                      (size_t)(r1 - r0) * Kc);
-					hm = h > hm ? h : hm;
-				}
-				if (!f16_range_ok(hm)) {
+			J->pack_inner = pack_a_range;
+			J->hmax = 0;
+			for (int j = 0; j < nk; j++)
+				parallel_for_off(ctx, j * J->nblk + b0, nbk, 4, checked ? pack_checked_a : pack_a_range, J);
+			if (checked && ctx->check_finite && !J->opt_a && packed_nonfinite(J->cv, J->hmax)) {
+				float amax = amax_all(ctx, J, M, amax_a_rows);
+				J->amax_part = NULL;
+				if (!isfinite(amax)) { prc = RK_ERR_NONFINITE; break; }
+			}
+			if (checked && J->opt_a) {
+				if (!f16_range_ok(J->hmax)) {
 					int rr1 = r1 < M ? r1 : M;
 					float amax = 0.f;
 					if (rr1 > r0) {
 						J->row_lo = r0; J->row_hi = rr1;
 						J->amax_part = scratch(ctx, 0, (size_t)M);
 						parallel_for(ctx, ceil_div(rr1 - r0, 64), 1, amax_a_rows, J);
-						for (int m = r0; m < rr1; m++) if (J->amax_part[m] > amax) amax = J->amax_part[m];
+						for (int m = r0; m < rr1; m++)
+							if (!(J->amax_part[m] <= amax)) amax = J->amax_part[m];       /* keeps a NaN */
 						J->row_lo = J->row_hi = 0; J->amax_part = NULL;
 					}
+					if (ctx->check_finite && !isfinite(amax)) { prc = RK_ERR_NONFINITE; break; }
 					if (amax != 0.f) {
 						J->a_scale = pow2_scale(amax);
 						for (int j = 0; j < nk; j++) parallel_for_off(ctx, j * J->nblk + b0, nbk, 4, pack_a_range, J);
@@ -1666,11 +1922,16 @@ relayout:
 			tu += now_us() - t0;
 		}
 	}
-	if (running) { pthread_join(S.th, NULL); if (S.rc) prc = -1; }
+	if (running) { pthread_join(S.th, NULL); if (S.rc && !prc) prc = -1; }
 	npu_unlock(ctx);
 	ctx->stats.pack_us += tp;
 	ctx->stats.unpack_us += tu;
+	if (J->out_bad) ctx->stats.out_nonfinite = 1;
 	return prc;
+nonfinite:
+	ctx->stats.pack_us += now_us() - t0;
+	set_err(ctx, "non-finite input");
+	return RK_ERR_NONFINITE;
 }
 
 /* ------------------------------------------------------------------------------------
@@ -1692,43 +1953,62 @@ static float amax_all(rk_ctx *ctx, job_t *J, int rows, range_fn fn) {
 	J->part_stride = rows;
 	/* items are 64-row blocks; the scan functions index amax_part by row */
 	pfor_batched(ctx, J, ceil_div(rows, 64), 1, fn);
-	float mx = 0.f;
-	for (size_t i = 0; i < (size_t)rows * nb; i++) if (J->amax_part[i] > mx) mx = J->amax_part[i];
-	return mx;
+	uint32_t mx = 0;             /* compare bit patterns: a float comparison would silently drop a NaN */
+	for (size_t i = 0; i < (size_t)rows * nb; i++) { uint32_t a = absbits(J->amax_part[i]); mx = a > mx ? a : mx; }
+	return bitsf(mx);
 }
 
-/* split x*s into hi = fp16(x*s) and lo = fp16((x*s - hi) * 2^11), stored as fp32 */
-static void split_a_range(void *v, int b, int e) {
-	job_t *J = v;   /* reuses fields: A source, C = destination [M][2K] */
-	for (int m = b; m < e; m++) {
-		float *d = J->C + (size_t)m * 2 * J->K;
-		for (int k = 0; k < J->K; k++) {
-			float x = J->A[(int64_t)m * J->sa_m + (int64_t)k * J->sa_k] * J->a_scale;
-			float hi = (float)(f16)x;
-			d[k] = hi;
-			d[J->K + k] = (float)(f16)((x - hi) * 2048.f);
+/* split x*s into hi = fp16(x*s) and lo = fp16((x*s - hi) * 2^11); both are written as fp16, which the fp16
+ * packers then copy as they are */
+static inline void split8(const float *in, uint16_t *hi, uint16_t *lo, float sc) {
+	float32x4_t a = vmulq_n_f32(vld1q_f32(in), sc), b = vmulq_n_f32(vld1q_f32(in + 4), sc);
+	float16x4_t ha = vcvt_f16_f32(a), hb = vcvt_f16_f32(b);
+	float16x4_t la = vcvt_f16_f32(vmulq_n_f32(vsubq_f32(a, vcvt_f32_f16(ha)), 2048.f));
+	float16x4_t lb = vcvt_f16_f32(vmulq_n_f32(vsubq_f32(b, vcvt_f32_f16(hb)), 2048.f));
+	vst1q_u16(hi, vreinterpretq_u16_f16(vcombine_f16(ha, hb)));
+	vst1q_u16(lo, vreinterpretq_u16_f16(vcombine_f16(la, lb)));
+}
+/* split n elements p[off + i*stride] */
+static void split_run(const void *p, int64_t off, int64_t stride, int t, int n, float sc, uint16_t *hi, uint16_t *lo) {
+	int i = 0;
+	float tmp[8];
+	for (; i < n; i += 8) {
+		const int c = n - i < 8 ? n - i : 8;
+		const float *in = tmp;
+		if (stride == 1 && t == RK_SRC_F32 && c == 8) in = (const float *)p + off + i;
+		else for (int j = 0; j < 8; j++) tmp[j] = j < c ? ld_el(p, off + (int64_t)(i + j) * stride, t) : 0.f;
+		if (c == 8) split8(in, hi + i, lo + i, sc);
+		else {
+			uint16_t h8[8], l8[8];
+			split8(in, h8, l8, sc);
+			memcpy(hi + i, h8, (size_t)c * 2);
+			memcpy(lo + i, l8, (size_t)c * 2);
 		}
+	}
+}
+typedef struct { const job_t *J; uint16_t *dst; } split_job;
+static void split_a_range(void *v, int b, int e) {
+	split_job *S = v;   /* destination [M][2K]: hi then lo */
+	const job_t *J = S->J;
+	for (int m = b; m < e; m++) {
+		uint16_t *d = S->dst + (size_t)m * 2 * J->K;
+		split_run(J->A, (int64_t)m * J->sa_m, J->sa_k, J->at, J->K, J->a_scale, d, d + J->K);
 	}
 }
 static void split_b_range(void *v, int b, int e) {
-	job_t *J = v;   /* destination [2K][N]: rows 0..K-1 = lo, rows K..2K-1 = hi */
-	for (int k = b; k < e; k++) {
-		float *lo = J->C + (size_t)k * J->N, *hi = J->C + (size_t)(J->K + k) * J->N;
-		for (int n = 0; n < J->N; n++) {
-			float x = J->B[(int64_t)k * J->sb_k + (int64_t)n * J->sb_n] * J->b_scale;
-			float h = (float)(f16)x;
-			hi[n] = h;
-			lo[n] = (float)(f16)((x - h) * 2048.f);
-		}
-	}
+	split_job *S = v;   /* destination [2K][N]: rows 0..K-1 = lo, rows K..2K-1 = hi */
+	const job_t *J = S->J;
+	for (int k = b; k < e; k++)
+		split_run(J->B, (int64_t)k * J->sb_k, J->sb_n, J->bt, J->N, J->b_scale,
+		          S->dst + (size_t)(J->K + k) * J->N, S->dst + (size_t)k * J->N);
 }
 
 static int gemm_front(rk_ctx *ctx, int prec, int batch, int M, int N, int K,
-                      const float *A, int64_t sa_b, int64_t sa_m, int64_t sa_k,
-                      const float *B, int64_t sb_b, int64_t sb_k, int64_t sb_n,
+                      const void *A, int64_t sa_b, int64_t sa_m, int64_t sa_k,
+                      const void *B, int64_t sb_b, int64_t sb_k, int64_t sb_n,
                       float *C, int64_t sc_b, int64_t ldc, int accumulate) {
 	job_t J = {
-		.A = A, .B = B, .sa_m = sa_m, .sa_k = sa_k, .sb_k = sb_k, .sb_n = sb_n,
+		.A = A, .B = B, .at = ctx->src_a, .bt = ctx->src_b, .sa_m = sa_m, .sa_k = sa_k, .sb_k = sb_k, .sb_n = sb_n,
 		.M = M, .N = N, .K = K, .C = C, .ldc = ldc, .accumulate = accumulate,
 		.a_scale = 1.f, .b_scale = 1.f, .out_mul = 1.f,
 		.batch = batch, .sa_b = sa_b, .sb_b = sb_b, .sc_b = sc_b,
@@ -1738,6 +2018,10 @@ static int gemm_front(rk_ctx *ctx, int prec, int batch, int M, int N, int K,
 	double t0;
 	if (J.bg && prec != RK_PREC_FP16 && prec != RK_PREC_BF16) {
 		set_err(ctx, "implicit im2col supports fp16 / bf16 only");
+		return -1;
+	}
+	if (J.bg && J.bt != RK_SRC_F32) {
+		set_err(ctx, "implicit im2col needs an fp32 x");
 		return -1;
 	}
 	if (J.bg && (K != J.bg->oh * J.bg->ow || N != J.bg->C * J.bg->kh * J.bg->kw)) {
@@ -1765,6 +2049,7 @@ static int gemm_front(rk_ctx *ctx, int prec, int batch, int M, int N, int K,
 			J.out_mul = 1.f / (J.a_scale * J.b_scale);
 			J.amax_part = NULL;
 			ctx->stats.pack_us += now_us() - t0;
+			/* the scans above dropped nothing: a non-finite operand gives scale 1 and shows in the packed data */
 		} else if (prec == RK_PREC_FP16 && ctx->autoscale >= 2) {
 			/* optimistic: pack at scale 1 and check the packed fp16 range (half the bytes of a scan of the
 			 * fp32 source); only operands outside [2^-10, 65504] get scanned and packed again with a
@@ -1774,7 +2059,8 @@ static int gemm_front(rk_ctx *ctx, int prec, int batch, int M, int N, int K,
 			J.opt_b = !hit;
 		}
 		if (!hit && ctx->wc_key && batch == 1) {
-			fresh = wc_new(ctx, 1, prec, wd, 2, (size_t)round_up(K, 32) * round_up(N, 32) * 2);
+			fresh = wc_new(ctx, 1, prec, wd, 2,
+			               (size_t)round_up(K, 32) * (N >= 384 ? round_up(round_up(N, 16), 48) : round_up(N, 32)) * 2);
 			if (fresh) fresh->scale = J.b_scale;
 		}
 		J.wc = hit ? hit : fresh;
@@ -1788,12 +2074,18 @@ static int gemm_front(rk_ctx *ctx, int prec, int batch, int M, int N, int K,
 		size_t RA = (size_t)M * batch, CB = (size_t)N * batch;
 		float *ra = scratch(ctx, 1, RA), *cb = scratch(ctx, 2, 2 * CB);
 		if (!ra || !cb) { set_err(ctx, "out of memory"); return -1; }
-		amax_all(ctx, &J, M, amax_a_rows);
+		if (!isfinite(amax_all(ctx, &J, M, amax_a_rows)) && ctx->check_finite) {
+			set_err(ctx, "non-finite input");
+			return RK_ERR_NONFINITE;
+		}
 		for (size_t m = 0; m < RA; m++) ra[m] = J.amax_part[m] > 0.f ? 127.f / J.amax_part[m] : 1.f;
 		if (hit) {
 			memcpy(cb, hit->col, 2 * CB * sizeof(float));
 		} else {
-			amax_all(ctx, &J, N, amax_b_cols);
+			if (!isfinite(amax_all(ctx, &J, N, amax_b_cols)) && ctx->check_finite) {
+				set_err(ctx, "non-finite input");
+				return RK_ERR_NONFINITE;
+			}
 			for (size_t n = 0; n < CB; n++) {
 				cb[n] = J.amax_part[n] > 0.f ? 127.f / J.amax_part[n] : 1.f;
 				cb[CB + n] = 1.f / cb[n];
@@ -1818,27 +2110,36 @@ static int gemm_front(rk_ctx *ctx, int prec, int batch, int M, int N, int K,
 		if (batch > 1) {   /* one batch element at a time */
 			r = 0;
 			for (int bb = 0; bb < batch && !r; bb++)
-				r = gemm_front(ctx, prec, 1, M, N, K, A + bb * sa_b, 0, sa_m, sa_k, B + bb * sb_b, 0, sb_k, sb_n,
-				               C + bb * sc_b, 0, ldc, accumulate);
+				r = gemm_front(ctx, prec, 1, M, N, K, eptr(A, bb * sa_b, ctx->src_a), 0, sa_m, sa_k,
+				               eptr(B, bb * sb_b, ctx->src_b), 0, sb_k, sb_n, C + bb * sc_b, 0, ldc, accumulate);
 			break;
 		}
 		J.batch = 1;
 		/* C = Ah*Bh + 2^-11 * (Ah*Bl' + Al'*Bh): two NPU GEMMs, ~fp32 accuracy */
 		t0 = now_us();
-		float sa = pow2_scale(amax_all(ctx, &J, M, amax_a_rows));
-		float sb = pow2_scale(amax_all(ctx, &J, N, amax_b_cols));
-		float *A2 = scratch(ctx, 1, (size_t)M * 2 * K), *B2 = scratch(ctx, 2, (size_t)2 * K * N);
+		const float amx_a = amax_all(ctx, &J, M, amax_a_rows);
+		const float amx_b = amax_all(ctx, &J, N, amax_b_cols);
+		if (ctx->check_finite && (!isfinite(amx_a) || !isfinite(amx_b))) {
+			set_err(ctx, "non-finite input");
+			return RK_ERR_NONFINITE;
+		}
+		float sa = pow2_scale(amx_a), sb = pow2_scale(amx_b);
+		/* fp16 hi / lo parts (two bytes per element each) in the float scratch buffers */
+		uint16_t *A2 = (uint16_t *)scratch(ctx, 1, (size_t)M * K);
+		uint16_t *B2 = (uint16_t *)scratch(ctx, 2, (size_t)K * N);
 		if (!A2 || !B2) { set_err(ctx, "out of memory"); return -1; }
 		job_t S = J;
 		S.a_scale = sa; S.b_scale = sb;
-		S.C = A2; parallel_for(ctx, M, 8, split_a_range, &S);
-		S.C = B2; parallel_for(ctx, K, 8, split_b_range, &S);
+		split_job SA = { &S, A2 }, SB = { &S, B2 };
+		parallel_for(ctx, M, 8, split_a_range, &SA);
+		parallel_for(ctx, K, 8, split_b_range, &SB);
 		ctx->stats.pack_us += now_us() - t0;
 		J.amax_part = NULL;
 		/* pass 1: Ah (first K columns of A2) x Bh (rows K..2K-1 of B2) */
 		job_t P = J;
 		P.bias = NULL; P.relu = 0;
 		P.dt = &DT_F16_F32; P.cv = CV_F16;
+		P.at = P.bt = RK_SRC_F16;
 		P.A = A2; P.sa_m = 2 * K; P.sa_k = 1;
 		P.B = B2 + (size_t)K * N; P.sb_k = N; P.sb_n = 1;
 		P.out_mul = 1.f / (sa * sb);
@@ -1847,6 +2148,7 @@ static int gemm_front(rk_ctx *ctx, int prec, int batch, int M, int N, int K,
 		/* pass 2: [Ah | Al'] x [Bl' ; Bh] over 2K, scaled by 2^-11 and added */
 		job_t Q = J;
 		Q.dt = &DT_F16_F32; Q.cv = CV_F16;
+		Q.at = Q.bt = RK_SRC_F16;
 		Q.A = A2; Q.sa_m = 2 * K; Q.sa_k = 1; Q.K = 2 * K;
 		Q.B = B2; Q.sb_k = N; Q.sb_n = 1;
 		Q.out_mul = 1.f / (2048.f * sa * sb);
@@ -1863,8 +2165,8 @@ static int gemm_front(rk_ctx *ctx, int prec, int batch, int M, int N, int K,
 
 /* Split calls whose NPU buffers would exceed max_buf: batch halves first, then row bands. */
 static int gemm_split(rk_ctx *ctx, int prec, int batch, int M, int N, int K,
-                      const float *A, int64_t sa_b, int64_t sa_m, int64_t sa_k,
-                      const float *B, int64_t sb_b, int64_t sb_k, int64_t sb_n,
+                      const void *A, int64_t sa_b, int64_t sa_m, int64_t sa_k,
+                      const void *B, int64_t sb_b, int64_t sb_k, int64_t sb_n,
                       float *C, int64_t sc_b, int64_t ldc, int accumulate) {
 	size_t Kp = (size_t)round_up(K, 32), Np = (size_t)round_up(N, 32), Mp = (size_t)round_up(M, 4);
 	size_t need = (size_t)batch * (Mp * Kp * 2 + Np * Kp * 2 + Mp * Np * 4);
@@ -1873,14 +2175,14 @@ static int gemm_split(rk_ctx *ctx, int prec, int batch, int M, int N, int K,
 		int b1 = batch / 2;
 		int r = gemm_split(ctx, prec, b1, M, N, K, A, sa_b, sa_m, sa_k, B, sb_b, sb_k, sb_n, C, sc_b, ldc, accumulate);
 		if (r) return r;
-		return gemm_split(ctx, prec, batch - b1, M, N, K, A + b1 * sa_b, sa_b, sa_m, sa_k, B + b1 * sb_b, sb_b,
-		                  sb_k, sb_n, C + b1 * sc_b, sc_b, ldc, accumulate);
+		return gemm_split(ctx, prec, batch - b1, M, N, K, eptr(A, b1 * sa_b, ctx->src_a), sa_b, sa_m, sa_k,
+		                  eptr(B, b1 * sb_b, ctx->src_b), sb_b, sb_k, sb_n, C + b1 * sc_b, sc_b, ldc, accumulate);
 	}
 	if (need > ctx->max_buf && M > 64) {
 		int m1 = (M / 2 + 3) & ~3;
 		int r = gemm_split(ctx, prec, batch, m1, N, K, A, sa_b, sa_m, sa_k, B, sb_b, sb_k, sb_n, C, sc_b, ldc, accumulate);
 		if (r) return r;
-		return gemm_split(ctx, prec, batch, M - m1, N, K, A + (int64_t)m1 * sa_m, sa_b, sa_m, sa_k, B, sb_b, sb_k, sb_n,
+		return gemm_split(ctx, prec, batch, M - m1, N, K, eptr(A, (int64_t)m1 * sa_m, ctx->src_a), sa_b, sa_m, sa_k, B, sb_b, sb_k, sb_n,
 		                  C + (int64_t)m1 * ldc, sc_b, ldc, accumulate);
 	}
 	return gemm_front(ctx, prec, batch, M, N, K, A, sa_b, sa_m, sa_k, B, sb_b, sb_k, sb_n, C, sc_b, ldc, accumulate);
@@ -1998,7 +2300,12 @@ int rk_conv_raw(rk_ctx *ctx, const rk_conv_cfg *c, const void *in_nhwc, const vo
  * Native convolution: fp32 NCHW in/out, NC1HWC2 on the NPU
  * ---------------------------------------------------------------------------------- */
 typedef struct {
-	const float *x, *w;
+	const void *x, *w;             /* elements of type xt / wt (RK_SRC_*) */
+	int xt, wt;
+	pack_fn pack_inner;
+	uint32_t hmax;                 /* largest packed |16-bit pattern| of the current packing pass */
+	int check_out;
+	uint32_t out_bad;
 	float *y;
 	int N, C, H, W, O, kh, kw, oh, ow;
 	int G, Cg, Og;                 /* groups, input / output channels per group */
@@ -2027,52 +2334,106 @@ static inline uint16_t h16(conv_job *J, float v) {
 /* x: items (group, b, chunk j, c1 group of 8 channels) -> [C1][H][W][8] */
 static void conv_pack_x(void *v, int b, int e) {
 	conv_job *J = v;
-	const int HW = J->H * J->W, g8 = J->Cc / 8;
+	const int HW = J->H * J->W, g8 = J->Cc / 8, xt = J->xt;
+	const float sc = J->bf16 ? 1.f : J->xs;
 	for (int it = b; it < e; it++) {
 		int c1 = it % g8, j = (it / g8) % J->nk, bb = (it / (g8 * J->nk)) % J->N, gr = it / (g8 * J->nk * J->N);
 		uint16_t *d = (uint16_t *)J->xp + (size_t)gr * J->x_grp + (size_t)bb * J->x_img + (size_t)j * J->x_chunk +
 		              (size_t)c1 * HW * 8;
 		int c0 = j * J->Cc + c1 * 8;
-		const float *src[8];
-		for (int t = 0; t < 8; t++)
-			src[t] = (c0 + t < J->Cg) ? J->x + ((size_t)bb * J->C + (size_t)gr * J->Cg + c0 + t) * HW : NULL;
+		const int64_t plane = ((int64_t)bb * J->C + (int64_t)gr * J->Cg + c0) * HW;    /* first of 8 channels */
 		int p0 = 0;
-#if HAVE_NEON8
 		if (c0 + 8 <= J->Cg) {
 			/* NCHW -> [H][W][8]: 8 channel rows x 8 pixels transposed in registers */
-			const float sc = J->bf16 ? 1.f : J->xs;
+			const void *src = eptr(J->x, plane, xt);
 			for (; p0 + 8 <= HW; p0 += 8)
-				tr8x8_cvt(src[0] + p0, HW, d + (size_t)p0 * 8, 8, sc, J->bf16);
+				tr8x8_cvt(eptr(src, p0, xt), HW, d + (size_t)p0 * 8, 8, sc, J->bf16, xt);
 		}
-#endif
-		if (J->bf16) {
-			for (int p = p0; p < HW; p++)
-				for (int t = 0; t < 8; t++) d[(size_t)p * 8 + t] = src[t] ? f32_to_bf16(src[t][p]) : 0;
-		} else {
-			for (int p = p0; p < HW; p++)
-				for (int t = 0; t < 8; t++) d[(size_t)p * 8 + t] = h16(J, src[t] ? src[t][p] * J->xs : 0.f);
-		}
+		const int nch = J->Cg - c0 < 8 ? J->Cg - c0 : 8;
+		for (int p = p0; p < HW; p++)
+			for (int t = 0; t < 8; t++)
+				d[(size_t)p * 8 + t] = t < nch ? h16(J, ld_el(J->x, plane + (int64_t)t * HW + p, xt) * sc) : 0;
 	}
 }
 
-/* w (O, Cg, kh, kw): items (group, chunk j, 16-kernel group) -> [Cc/32][kh][kw][16][32] */
+/* w (O, Cg, kh, kw): items (group, chunk j, 16-kernel group) -> [Cc/32][kh][kw][16][32].
+ * Each kernel's Cc * kh * kw source values are contiguous: convert that run with NEON, then scatter the 16-bit
+ * results (a plain copy for 1x1 kernels, LD2-LD4 for 2..4 taps). */
 static void conv_pack_w(void *v, int b, int e) {
+	conv_job *J = v;
+	const int ng = J->Op / 16, khw = J->kh * J->kw, Cc = J->Cc;
+	uint16_t stackbuf[2048], *tmp = stackbuf;
+	if ((size_t)Cc * khw > 2048) tmp = malloc((size_t)Cc * khw * 2);
+	for (int it = b; it < e; it++) {
+		int og = it % ng, j = (it / ng) % J->nk, gr = it / (ng * J->nk);
+		uint16_t *d = (uint16_t *)J->wp + (size_t)gr * J->w_grp + (size_t)j * J->w_chunk + (size_t)og * 16 * Cc * khw;
+		const int c0 = j * Cc, cn = J->Cg - c0 < Cc ? (J->Cg - c0 > 0 ? J->Cg - c0 : 0) : Cc;
+		for (int o2 = 0; o2 < 16; o2++) {
+			const int o = og * 16 + o2;
+			const int valid = o < J->Og ? cn : 0;
+			if (tmp) {
+				if (valid) cvt_run(tmp, J->w, (((int64_t)gr * J->Og + o) * J->Cg + c0) * khw, valid * khw, J->wt,
+				                   J->bf16 ? 1.f : J->ws, J->bf16);
+				if (valid < Cc) memset(tmp + (size_t)valid * khw, 0, (size_t)(Cc - valid) * khw * 2);
+				for (int cb = 0; cb < Cc / 32; cb++) {
+					const uint16_t *src = tmp + (size_t)cb * 32 * khw;
+					uint16_t *out = d + (size_t)cb * khw * 16 * 32 + (size_t)o2 * 32;     /* + kk * 16 * 32 */
+					if (khw == 1) {
+						memcpy(out, src, 64);
+					} else if (khw == 2) {
+						for (int c = 0; c < 32; c += 8) {
+							uint16x8x2_t q = vld2q_u16(src + (size_t)c * 2);
+							for (int k = 0; k < 2; k++) vst1q_u16(out + (size_t)k * 512 + c, q.val[k]);
+						}
+					} else if (khw == 3) {
+						for (int c = 0; c < 32; c += 8) {
+							uint16x8x3_t q = vld3q_u16(src + (size_t)c * 3);
+							for (int k = 0; k < 3; k++) vst1q_u16(out + (size_t)k * 512 + c, q.val[k]);
+						}
+					} else if (khw == 4) {
+						for (int c = 0; c < 32; c += 8) {
+							uint16x8x4_t q = vld4q_u16(src + (size_t)c * 4);
+							for (int k = 0; k < 4; k++) vst1q_u16(out + (size_t)k * 512 + c, q.val[k]);
+						}
+					} else {
+						for (int k = 0; k < khw; k++) {
+							uint16_t *dk = out + (size_t)k * 512;
+							for (int c = 0; c < 32; c++) dk[c] = src[(size_t)c * khw + k];
+						}
+					}
+				}
+			} else {
+				for (int c = 0; c < Cc; c++)
+					for (int k = 0; k < khw; k++)
+						d[(size_t)(c / 32) * khw * 512 + (size_t)k * 512 + (size_t)o2 * 32 + c % 32] =
+						    c < valid ? h16(J, ld_el(J->w, (((int64_t)gr * J->Og + o) * J->Cg + c0 + c) * khw + k, J->wt) * J->ws) : 0;
+			}
+		}
+	}
+	if (tmp != stackbuf) free(tmp);
+}
+
+/* packing wrappers that record the largest packed bit pattern (see pack_checked_a) */
+static void conv_pack_x_checked(void *v, int b, int e) {
+	conv_job *J = v;
+	const int HW = J->H * J->W, g8 = J->Cc / 8;
+	for (int it = b; it < e; it++) {
+		conv_pack_x(J, it, it + 1);
+		int c1 = it % g8, j = (it / g8) % J->nk, bb = (it / (g8 * J->nk)) % J->N, gr = it / (g8 * J->nk * J->N);
+		const uint16_t *d = (const uint16_t *)J->xp + (size_t)gr * J->x_grp + (size_t)bb * J->x_img +
+		                    (size_t)j * J->x_chunk + (size_t)c1 * HW * 8;
+		atomic_max_u32(&J->hmax, blk_hmax(d, (size_t)HW * 8));
+	}
+}
+static void conv_pack_w_checked(void *v, int b, int e) {
 	conv_job *J = v;
 	const int ng = J->Op / 16, khw = J->kh * J->kw;
 	for (int it = b; it < e; it++) {
+		conv_pack_w(J, it, it + 1);
 		int og = it % ng, j = (it / ng) % J->nk, gr = it / (ng * J->nk);
-		uint16_t *d = (uint16_t *)J->wp + (size_t)gr * J->w_grp + (size_t)j * J->w_chunk + (size_t)og * 16 * J->Cc * khw;
-		size_t n = 0;
-		for (int cb = 0; cb < J->Cc / 32; cb++)
-			for (int ky = 0; ky < J->kh; ky++)
-				for (int kx = 0; kx < J->kw; kx++)
-					for (int o2 = 0; o2 < 16; o2++)
-						for (int c2 = 0; c2 < 32; c2++) {
-							int o = og * 16 + o2, c = j * J->Cc + cb * 32 + c2;
-							float v0 = (o < J->Og && c < J->Cg)
-							           ? J->w[((((size_t)gr * J->Og + o) * J->Cg + c) * J->kh + ky) * J->kw + kx] * J->ws : 0.f;
-							d[n++] = h16(J, v0);
-						}
+		const uint16_t *d = (const uint16_t *)J->wp + (size_t)gr * J->w_grp + (size_t)j * J->w_chunk +
+		                    (size_t)og * 16 * J->Cc * khw;
+		atomic_max_u32(&J->hmax, blk_hmax(d, (size_t)16 * J->Cc * khw));
 	}
 }
 
@@ -2185,26 +2546,85 @@ static void conv_unpack_y(void *v, int b, int e) {
 	}
 }
 
-typedef struct { const float *p; size_t n; uint32_t *part; } amax_job;
+/* conv_unpack_y, then a non-finite check of the planes it just wrote (still in cache) */
+static void conv_unpack_checked(void *v, int b, int e) {
+	conv_job *J = v;
+	conv_unpack_y(v, b, e);
+	const size_t OHW = (size_t)J->oh * J->ow;
+	for (int it = b; it < e; it++)
+		if (blk_nonfinite(J->y + (size_t)it * OHW, OHW)) { __atomic_store_n(&J->out_bad, 1, __ATOMIC_RELAXED); break; }
+}
+
+typedef struct { const void *p; int t; size_t n; uint32_t *part; } amax_job;
 static void amax_flat(void *v, int b, int e) {
 	amax_job *A = v;
 	for (int it = b; it < e; it++) {
 		size_t i0 = (size_t)it * 65536, i1 = i0 + 65536 < A->n ? i0 + 65536 : A->n;
-		const uint32_t *s = (const uint32_t *)A->p;
 		uint32_t x = 0;
-		for (size_t i = i0; i < i1; i++) { uint32_t a = s[i] & 0x7fffffffu; x = a > x ? a : x; }
+		if (A->t == RK_SRC_F32) {
+			const uint32_t *s = A->p;
+			for (size_t i = i0; i < i1; i++) { uint32_t a = s[i] & 0x7fffffffu; x = a > x ? a : x; }
+		} else {
+			for (size_t i = i0; i < i1; i++) { uint32_t a = ld_abs(A->p, (int64_t)i, A->t); x = a > x ? a : x; }
+		}
 		A->part[it] = x;
 	}
 }
-static float amax_par(rk_ctx *ctx, const float *p, size_t n) {
+static float amax_par(rk_ctx *ctx, const void *p, int t, size_t n) {
 	int items = (int)((n + 65535) / 65536);
 	uint32_t *part = (uint32_t *)scratch(ctx, 0, (size_t)items);
-	if (!part) { float m = 0.f; for (size_t i = 0; i < n; i++) m = fabsf(p[i]) > m ? fabsf(p[i]) : m; return m; }
-	amax_job A = { p, n, part };
+	if (!part) {
+		uint32_t m = 0;
+		for (size_t i = 0; i < n; i++) { uint32_t a = ld_abs(p, (int64_t)i, t); m = a > m ? a : m; }
+		return bitsf(m);
+	}
+	amax_job A = { p, t, n, part };
 	parallel_for(ctx, items, 1, amax_flat, &A);
 	uint32_t m = 0;
 	for (int i = 0; i < items; i++) m = part[i] > m ? part[i] : m;
 	return bitsf(m);
+}
+
+/*
+ * One row of a wide image with many channel groups (or a tall kernel) may not fit the convolution buffer beside
+ * the weights: even the 7x7 / stride 2 stem of a ResNet at 224x224 doesn't. Compute the left and right halves of
+ * the output as two convolutions over the (overlapping) column ranges of the input they need.
+ */
+int rk_conv2d_ex(rk_ctx *ctx, int prec, int N, int C, int H, int W, const float *x,
+                 int O, int kh, int kw, const float *w, int sy, int sx, int pt, int pl,
+                 int oh, int ow, float *y, int accumulate, int groups);
+static int conv_split_width(rk_ctx *ctx, int prec, int N, int C, int H, int W, const float *x,
+                            int O, int kh, int kw, const float *w, int sy, int sx, int pt, int pl,
+                            int oh, int ow, float *y, int accumulate, int groups) {
+	const int es = src_size(ctx->src_a), left = (ow + 1) / 2;
+	for (int side = 0; side < 2; side++) {
+		const int o0 = side ? left : 0, on = side ? ow - left : left;
+		if (on <= 0) continue;
+		int first = o0 * sx - pl;                                  /* first input column the tile reads */
+		const int tpl = first < 0 ? -first : 0;
+		if (first < 0) first = 0;
+		int end = (o0 + on - 1) * sx - pl + kw;                    /* one past the last one */
+		if (end > W) end = W;
+		const int tw = end - first;
+		if (tw < 1 || tw >= W) return RK_ERR_UNSUPPORTED;          /* a split would not narrow the image */
+		char *tx = malloc((size_t)N * C * H * tw * es);
+		float *ty = malloc((size_t)N * O * oh * on * sizeof(float));
+		if (!tx || !ty) { free(tx); free(ty); set_err(ctx, "out of memory"); return -1; }
+		for (size_t r = 0; r < (size_t)N * C * H; r++)
+			memcpy(tx + r * tw * es, (const char *)x + (r * W + first) * es, (size_t)tw * es);
+		int rc = rk_conv2d_ex(ctx, prec, N, C, H, tw, (const float *)tx, O, kh, kw, w, sy, sx, pt, tpl, oh, on, ty, 0,
+		                      groups);
+		if (!rc)
+			for (size_t r = 0; r < (size_t)N * O * oh; r++) {
+				float *d = y + r * ow + o0;
+				if (accumulate) for (int i = 0; i < on; i++) d[i] += ty[r * on + i];
+				else memcpy(d, ty + r * on, (size_t)on * sizeof(float));
+			}
+		free(tx);
+		free(ty);
+		if (rc) return rc;
+	}
+	return 0;
 }
 
 int rk_conv2d_ex(rk_ctx *ctx, int prec, int N, int C, int H, int W, const float *x,
@@ -2214,7 +2634,7 @@ int rk_conv2d_ex(rk_ctx *ctx, int prec, int N, int C, int H, int W, const float 
 	    kh > 31 || kw > 31 || sy < 1 || sx < 1 || sy > 7 || sx > 7 || pt < 0 || pl < 0 || pt > 15 || pl > 15 ||
 	    W > 2047 || H > 2047 || groups < 1 || C % groups || O % groups) {
 		set_err(ctx, "unsupported convolution geometry");
-		return -1;
+		return RK_ERR_UNSUPPORTED;
 	}
 	const dtype_t *dt = prec == RK_PREC_BF16 ? &DT_BF16_F32 : &DT_F16_F32;
 	const int G = groups, Cg = C / G, Og = O / G;
@@ -2222,39 +2642,77 @@ int rk_conv2d_ex(rk_ctx *ctx, int prec, int N, int C, int H, int W, const float 
 	conv_job J = { .x = x, .w = w, .y = y, .N = N, .C = C, .H = H, .W = W, .O = O, .kh = kh, .kw = kw,
 	               .oh = oh, .ow = ow, .G = G, .Cg = Cg, .Og = Og, .bf16 = prec == RK_PREC_BF16,
 	               .xs = 1.f, .ws = 1.f, .out_mul = 1.f, .accumulate = accumulate,
+	               .xt = ctx->src_a, .wt = ctx->src_b, .check_out = ctx->check_finite,
 	               .bias = ctx->epi_bias, .relu = ctx->epi_relu };
 	const int khw = kh * kw;
 	/* channel chunks: a 16-kernel weight group must fit in <= 8 banks, and one input row in the rest */
-	int Cp = round_up(Cg, 32), Cc = Cp;
+	int Cp, Cc = round_up(Cg, 32), nk;
 	while (Cc > 32 && (16L * khw * Cc * 2 > 8L * CBUF_BANK_SIZE)) Cc = round_up(Cc / 2, 32);
-	int nk = ceil_div(Cp, Cc);
-	Cc = round_up(ceil_div(Cp, nk), 32);
-	Cp = Cc * nk;
 	int Op = round_up(Og, 16);
-	if (Op > 4096) { set_err(ctx, "too many output channels (%d) for one convolution", O); return -1; }
+	if (Op > 4096) { set_err(ctx, "too many output channels (%d) for one convolution", O); return RK_ERR_UNSUPPORTED; }
+	long wgroup, wall, entries_row;
+	int wbanks, orows, nslice, max_in_rows, dbanks_all, weights_fit;
+	int wstream = 0;               /* weight banks that have to be reserved because the weights are streamed */
+	for (;;) {
+		nk = ceil_div(round_up(Cg, 32), Cc);
+		Cc = round_up(ceil_div(round_up(Cg, 32), nk), 32);
+		Cp = Cc * nk;
+		/* CBUF split */
+		wgroup = 16L * khw * Cc * 2;
+		wall = (long)Op * khw * Cc * 2;
+		wbanks = (int)ceil_div((int)(wall < 4L * CBUF_BANK_SIZE ? wall : (wgroup > 4L * CBUF_BANK_SIZE ? wgroup : 4L * CBUF_BANK_SIZE)), CBUF_BANK_SIZE);
+		if (wbanks < wstream) wbanks = wstream;
+		if (wbanks < 1) wbanks = 1;
+		const int dbanks_max = CBUF_BANKS - wbanks;
+		entries_row = (W * 2L * (Cc / 8) + 7) / 8;                  /* CBUF entries (128 B) per input row */
+		const long rows_fit = (dbanks_max * 256L) / entries_row;    /* input rows that fit */
+		if (rows_fit < kh + 2) {
+			if (wstream && Cc > 32) { Cc = round_up(Cc / 2, 32); wstream = 0; continue; }
+			set_err(ctx, "image row too wide for CBUF (W=%d, C=%d)", W, Cg);
+			if (ow < 2) return RK_ERR_UNSUPPORTED;
+			return conv_split_width(ctx, prec, N, C, H, W, x, O, kh, kw, w, sy, sx, pt, pl, oh, ow, y, accumulate, groups);
+		}
+		/* output rows per slice: (rows-1)*sy + kh input rows (+1 preload) must fit */
+		orows = (int)((rows_fit - 1 - kh) / sy) + 1;
+		/* FEATURE_GRAINS (input rows + 1) is a 10-bit field */
+		const int orows_grains = (1022 - kh) / sy + 1;
+		if (orows > orows_grains) orows = orows_grains;
+		if (orows > oh) orows = oh;
+		nslice = ceil_div(oh, orows);
+		orows = ceil_div(oh, nslice);
+		max_in_rows = (orows - 1) * sy + kh;
+		if (max_in_rows > H) max_in_rows = H;
+		dbanks_all = ceil_div((int)(entries_row * (max_in_rows + 1)), 256);
+		if (dbanks_all > dbanks_max) dbanks_all = dbanks_max;
+		wbanks = CBUF_BANKS - dbanks_all;
+		weights_fit = wall <= (long)wbanks * CBUF_BANK_SIZE;
+		/* Streamed weights hang the NPU when one 16-kernel group nearly fills the weight banks (11x11 over 64
+		 * channels: 7.6 of 8 banks; 11x11 over 32: 3.8 of 4), while 6.1 of 8 and 2.25 of 4 work. Keep a quarter
+		 * of a group of headroom. */
+		const int need = (int)ceil_div((int)(wgroup + wgroup / 4), CBUF_BANK_SIZE);
+		if (weights_fit || wbanks >= need) break;
+		if (need < CBUF_BANKS && need > wstream) { wstream = need; continue; }
+		if (Cc > 32) { Cc = round_up(Cc / 2, 32); wstream = 0; continue; }
+		set_err(ctx, "convolution kernel %dx%d is too large to stream", kh, kw);
+		return RK_ERR_UNSUPPORTED;
+	}
 	J.Cp = Cp; J.Cc = Cc; J.nk = nk; J.Op = Op;
-	/* CBUF split */
-	long wgroup = 16L * khw * Cc * 2, wall = (long)Op * khw * Cc * 2;
-	int wbanks = (int)ceil_div((int)(wall < 4L * CBUF_BANK_SIZE ? wall : (wgroup > 4L * CBUF_BANK_SIZE ? wgroup : 4L * CBUF_BANK_SIZE)), CBUF_BANK_SIZE);
-	if (wbanks < 1) wbanks = 1;
-	int dbanks_max = CBUF_BANKS - wbanks;
-	long entries_row = (W * 2L * (Cc / 8) + 7) / 8;                  /* CBUF entries (128 B) per input row */
-	long rows_fit = (dbanks_max * 256L) / entries_row;                /* input rows that fit */
-	if (rows_fit < kh + 2) { set_err(ctx, "image row too wide for CBUF (W=%d, C=%d)", W, Cg); return -1; }
-	/* output rows per slice: (rows-1)*sy + kh input rows (+1 preload) must fit */
-	int orows = (int)((rows_fit - 1 - kh) / sy) + 1;
-	/* FEATURE_GRAINS (input rows + 1) is a 10-bit field */
-	int orows_grains = (1022 - kh) / sy + 1;
-	if (orows > orows_grains) orows = orows_grains;
-	if (orows > oh) orows = oh;
-	int nslice = ceil_div(oh, orows);
-	orows = ceil_div(oh, nslice);
-	int max_in_rows = (orows - 1) * sy + kh;
+	/* a job needs three or more tasks to run on all three cores: cut a single image into more row slices */
+	if (ctx->split && ctx->mode == 2) {
+		const long T0 = (long)G * N * nk * nslice;
+		if (T0 % 3 && T0 < 12 && (double)N * oh * ow * O * khw * Cg >= (double)ctx->split_min) {
+			const int ns3 = round_up(nslice, 3), r3 = ceil_div(oh, ns3);
+			if (r3 >= 4 && ceil_div(oh, r3) == ns3) { nslice = ns3; orows = r3; }
+		}
+	}
+	max_in_rows = (orows - 1) * sy + kh;           /* fewer rows per slice may free data banks for weights */
 	if (max_in_rows > H) max_in_rows = H;
-	int dbanks_all = ceil_div((int)(entries_row * (max_in_rows + 1)), 256);
-	if (dbanks_all > dbanks_max) dbanks_all = dbanks_max;
+	{
+		const int need_d = ceil_div((int)(entries_row * (max_in_rows + 1)), 256);
+		if (need_d < dbanks_all) dbanks_all = need_d;
+	}
 	wbanks = CBUF_BANKS - dbanks_all;
-	int weights_fit = wall <= (long)wbanks * CBUF_BANK_SIZE;
+	weights_fit = wall <= (long)wbanks * CBUF_BANK_SIZE;
 	/* Erratum (found with tests/test_conv.py's padding sweep): with 2 or more rows of zero padding at the
 	 * top or bottom, a task that reuses the weights already in CBUF (CBUF_WEIGHT_REUSE) from the previous
 	 * task computes wrong results, typically for every second image (e.g. C=96, 5x5 input, 3x3 kernel,
@@ -2264,7 +2722,7 @@ int rk_conv2d_ex(rk_ctx *ctx, int prec, int N, int C, int H, int W, const float 
 	int pad_bottom = (oh - 1) * sy + kh - H - pt;
 	int reuse_ok = (pt < 2 && pad_bottom < 2) || env_int("RKNPU_CONV_REUSE_PAD", 0);   /* 1 = old behaviour */
 	int T = G * N * nk * nslice;
-	if (T > 64 * PC_TASK_LIMIT) { set_err(ctx, "convolution needs too many NPU tasks (%d)", T); return -1; }
+	if (T > 64 * PC_TASK_LIMIT) { set_err(ctx, "convolution needs too many NPU tasks (%d)", T); return RK_ERR_UNSUPPORTED; }
 
 	J.x_chunk = (size_t)Cc * H * W; J.x_img = J.x_chunk * nk; J.x_grp = J.x_img * N;
 	J.w_chunk = (size_t)Op * khw * Cc; J.w_grp = J.w_chunk * nk;
@@ -2281,8 +2739,8 @@ int rk_conv2d_ex(rk_ctx *ctx, int prec, int N, int C, int H, int W, const float 
 		int n1 = N / 2;
 		int r = rk_conv2d_ex(ctx, prec, n1, C, H, W, x, O, kh, kw, w, sy, sx, pt, pl, oh, ow, y, accumulate, groups);
 		if (r) return r;
-		return rk_conv2d_ex(ctx, prec, N - n1, C, H, W, x + (size_t)n1 * C * H * W, O, kh, kw, w, sy, sx, pt, pl, oh, ow,
-		                    y + (size_t)n1 * O * oh * ow, accumulate, groups);
+		return rk_conv2d_ex(ctx, prec, N - n1, C, H, W, eptr(x, (int64_t)n1 * C * H * W, ctx->src_a), O, kh, kw, w,
+		                    sy, sx, pt, pl, oh, ow, y + (size_t)n1 * O * oh * ow, accumulate, groups);
 	}
 	ctx->stats.tasks += T;
 
@@ -2310,25 +2768,36 @@ int rk_conv2d_ex(rk_ctx *ctx, int prec, int N, int C, int H, int W, const float 
 
 	double t0 = now_us();
 	const int opt = !J.bf16 && ctx->autoscale >= 2;    /* optimistic fp16 scaling, as in gemm_front */
+	const size_t xn = (size_t)N * C * H * W, wn = (size_t)O * Cg * khw;
 	if (!J.bf16 && ctx->autoscale == 1) {
-		J.xs = pow2_scale(amax_par(ctx, x, (size_t)N * C * H * W));
-		J.ws = pack_w ? pow2_scale(amax_par(ctx, w, (size_t)O * Cg * khw)) : wc->scale;
+		J.xs = pow2_scale(amax_par(ctx, x, J.xt, xn));
+		J.ws = pack_w ? pow2_scale(amax_par(ctx, w, J.wt, wn)) : wc->scale;
 	} else if (opt && !pack_w) {
 		J.ws = wc->scale;
 	}
-	parallel_for(ctx, G * N * nk * (Cc / 8), 1, conv_pack_x, &J);
-	if (opt && !f16_range_ok(hmax_par(ctx, J.xp, xb / 2))) {
-		float amax = amax_par(ctx, x, (size_t)N * C * H * W);
-		if (amax != 0.f) {
+	J.hmax = 0;
+	parallel_for(ctx, G * N * nk * (Cc / 8), 1, conv_pack_x_checked, &J);
+	if (opt ? !f16_range_ok(J.hmax) : ctx->check_finite && packed_nonfinite(J.bf16 ? CV_BF16 : CV_F16, J.hmax)) {
+		float amax = amax_par(ctx, x, J.xt, xn);
+		if (ctx->check_finite && !isfinite(amax)) {
+			if (wc && pack_w) rk_wcache_drop(ctx, wc->key);
+			goto nonfinite;
+		}
+		if (opt && amax != 0.f) {
 			J.xs = pow2_scale(amax);
 			parallel_for(ctx, G * N * nk * (Cc / 8), 1, conv_pack_x, &J);
 		}
 	}
 	if (pack_w) {
-		parallel_for(ctx, G * nk * (Op / 16), 1, conv_pack_w, &J);
-		if (opt && !f16_range_ok(hmax_par(ctx, J.wp, wb / 2))) {
-			float amax = amax_par(ctx, w, (size_t)O * Cg * khw);
-			if (amax != 0.f) {
+		J.hmax = 0;
+		parallel_for(ctx, G * nk * (Op / 16), 1, conv_pack_w_checked, &J);
+		if (opt ? !f16_range_ok(J.hmax) : ctx->check_finite && packed_nonfinite(J.bf16 ? CV_BF16 : CV_F16, J.hmax)) {
+			float amax = amax_par(ctx, w, J.wt, wn);
+			if (ctx->check_finite && !isfinite(amax)) {
+				if (wc) rk_wcache_drop(ctx, wc->key);
+				goto nonfinite;
+			}
+			if (opt && amax != 0.f) {
 				J.ws = pow2_scale(amax);
 				parallel_for(ctx, G * nk * (Op / 16), 1, conv_pack_w, &J);
 			}
@@ -2375,7 +2844,8 @@ int rk_conv2d_ex(rk_ctx *ctx, int prec, int N, int C, int H, int W, const float 
 		 * A new group (bb == 0 && sl == 0) brings new weights. */
 		int dbanks = dbanks_all;
 		size_t xo = (size_t)gr * J.x_grp + (size_t)bb * J.x_img + (size_t)j * J.x_chunk + (size_t)in0 * W * 8;
-		size_t yo = (size_t)gr * J.y_grp + (size_t)bb * J.y_img + (size_t)j * J.y_chunk + (size_t)r0 * ow * 4;
+		/* elements per output row of one surface: 4-channel fp32 atoms, or 8-channel fp16 atoms */
+		size_t yo = (size_t)gr * J.y_grp + (size_t)bb * J.y_img + (size_t)j * J.y_chunk + (size_t)r0 * ow * (out16 ? 8 : 4);
 		task_desc d = {
 			.dt = dt, .m = in_rows, .k = Cc, .n = Op, .grains = in_rows + 1,
 			.dbanks = dbanks, .wbanks = CBUF_BANKS - dbanks,
@@ -2404,8 +2874,9 @@ int rk_conv2d_ex(rk_ctx *ctx, int prec, int N, int C, int H, int W, const float 
 	npu_unlock(ctx);
 	buf_sync(ctx, &ctx->c, yb, RKNPU_MEM_SYNC_FROM_DEVICE);
 	t0 = now_us();
-	parallel_for(ctx, N * O, out16 ? 8 : 4, conv_unpack_y, &J);
+	parallel_for(ctx, N * O, out16 ? 8 : 4, J.check_out ? conv_unpack_checked : conv_unpack_y, &J);
 	ctx->stats.unpack_us += now_us() - t0;
+	if (J.out_bad && !(out16 && J.ovf)) ctx->stats.out_nonfinite = 1;
 	if (out16 && J.ovf) {            /* an fp16 output overflowed: redo this convolution with fp32 outputs */
 		ctx->conv_no16 = 1;
 		int r = rk_conv2d_ex(ctx, prec, N, C, H, W, x, O, kh, kw, w, sy, sx, pt, pl, oh, ow, y, accumulate, groups);
@@ -2413,6 +2884,10 @@ int rk_conv2d_ex(rk_ctx *ctx, int prec, int N, int C, int H, int W, const float 
 		return r;
 	}
 	return 0;
+nonfinite:
+	ctx->stats.pack_us += now_us() - t0;
+	set_err(ctx, "non-finite input");
+	return RK_ERR_NONFINITE;
 }
 
 int rk_conv2d_grouped(rk_ctx *ctx, int prec, int N, int C, int H, int W, const float *x,
@@ -2434,3 +2909,6 @@ int rk_conv2d(rk_ctx *ctx, int prec, int N, int C, int H, int W, const float *x,
 #include "rknpu_eltwise.c"
 #include "rknpu_dwconv.c"
 #include "rknpu_bnorm.c"
+#include "rknpu_norm.c"
+#include "rknpu_cpumm.c"
+#include "rknpu_optim.c"

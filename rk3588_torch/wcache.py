@@ -12,7 +12,12 @@ every hit by comparing a small sample of the tensor, which also catches updates 
 the version counter (``p.data.add_(...)``; one element of every row and column is compared). A strong reference to each cached tensor keeps its
 memory from being reused by another tensor while the entry exists.
 
-Environment: RKNPU_WCACHE=0 disables it; RKNPU_WCACHE_MB caps the NPU memory (default 256).
+When the weights in use don't all fit under the cap, the library does not evict least-recently-used entries
+blindly (a loop over the layers of a model would then miss on every call): it keeps a stable subset, and only
+replaces an entry with a weight that has been asked for twice since that entry was last used.
+
+Environment: RKNPU_WCACHE=0 disables it; RKNPU_WCACHE_MB caps the NPU memory (default 256);
+RKNPU_WCACHE_POLICY=lru restores plain least-recently-used eviction.
 """
 import itertools
 import os
@@ -23,8 +28,8 @@ from collections import OrderedDict
 import torch
 
 ENABLED = os.environ.get("RKNPU_WCACHE", "1") not in ("0", "false", "no")
-MAX_ENTRIES = int(os.environ.get("RKNPU_WCACHE_ENTRIES", "512"))
-# NPU memory the library keeps for packed weights (it evicts the least recently used beyond this);
+MAX_ENTRIES = int(os.environ.get("RKNPU_WCACHE_ENTRIES", "4096"))
+# NPU memory the library keeps for packed weights;
 # mirrors RKNPU_WCACHE_MB / NPU.set_wcache_mb so the module can tell when the weights in use don't fit
 CAP_MB = int(os.environ.get("RKNPU_WCACHE_MB", "256"))
 SAMPLE = 4096                    # fingerprint: up to this many rows and this many columns
@@ -36,6 +41,19 @@ _entries = OrderedDict()         # signature -> (key, tensor, fingerprint)
 _by_slot = {}                    # signature without the version -> signature (to drop old versions)
 _stats = {"hits": 0, "misses": 0, "stale": 0}
 _warned_cap = False
+
+
+def _after_fork_in_child():
+    """The keys name entries of the parent's NPU handle, which a forked child doesn't use (see _lib)."""
+    global _lock
+    _lock = threading.Lock()
+    _seen.clear()
+    _entries.clear()
+    _by_slot.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 def _fingerprint(t):
@@ -70,10 +88,9 @@ def _warn_if_over_cap():
         _warned_cap = True
         warnings.warn(
             f"rk3588_torch: the {len(_entries)} weights reused across NPU calls need about {total >> 20} MB "
-            f"packed, but the weight cache is capped at {CAP_MB} MB (RKNPU_WCACHE_MB). When a loop cycles "
-            "through more weights than fit, least-recently-used eviction makes every weight miss on every "
-            "step, so the cache costs time instead of saving it. Raise RKNPU_WCACHE_MB if the board has "
-            "memory to spare, or set RKNPU_WCACHE=0.", RuntimeWarning, stacklevel=4)
+            f"packed, but the weight cache is capped at {CAP_MB} MB (RKNPU_WCACHE_MB). A stable subset stays "
+            "cached and the rest are re-packed on every use. Raise RKNPU_WCACHE_MB if the board has memory "
+            "to spare.", RuntimeWarning, stacklevel=4)
 
 
 def lookup(t, tag, check=None):
@@ -121,6 +138,15 @@ def lookup(t, tag, check=None):
         _stats["misses"] += 1
         _warn_if_over_cap()
         return key, False
+
+
+def discard(key):
+    """Forget the entry with this cache key (its weight turned out to hold inf / NaN)."""
+    with _lock:
+        for sig, ent in _entries.items():
+            if ent[0] == key:
+                _drop(sig)
+                return
 
 
 def key_for(t, tag):

@@ -20,7 +20,7 @@ import torch
 import torch.nn.functional as F
 from torch.overrides import TorchFunctionMode
 
-from . import bnorm, eltwise, fastmm, norm, ops, rnn
+from . import attn, bnorm, eltwise, fastmm, norm, ops, rnn
 
 _MM_FUNCS = {torch.mm, torch.Tensor.mm, torch.matmul, torch.Tensor.matmul, torch.Tensor.__matmul__}
 _BMM_FUNCS = {torch.bmm, torch.Tensor.bmm}
@@ -323,8 +323,12 @@ class NPUMode(TorchFunctionMode):
             if _tensors_ok(q, k, v) and (m is None or isinstance(m, torch.Tensor)) and q.dim() >= 3:
                 L, E = q.shape[-2:]
                 S = k.shape[-2]
+                r = None
                 if _big_enough(q.numel() // max(E, 1) * S * E) and ops.attention_on_npu(L, S, E):
-                    return ops.scaled_dot_product_attention(q, k, v, **params)
+                    r = ops.scaled_dot_product_attention(q, k, v, **params)
+                if r is None:                          # small heads: the library's CPU flash attention
+                    r = attn.sdpa(q, k, v, **params)
+                return r
             return None
         if self.attention and func is F.multi_head_attention_forward:
             try:

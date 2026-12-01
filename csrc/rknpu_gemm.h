@@ -29,6 +29,7 @@ typedef struct {
 	double sync_us;     /* CPU cache maintenance (MEM_SYNC ioctls) */
 	int    cache_hits;  /* weight operands taken from the packed-weight cache */
 	int    waves;       /* pipeline waves of the last GEMM (1 = not pipelined; pack/unpack then overlap submit) */
+	int    out_nonfinite; /* an output held inf / NaN (only checked after rk_set_check_finite(ctx, 1)) */
 } rk_stats;
 
 /* Opens the NPU DRM node (NULL = auto-detect the "rknpu" card). Returns NULL on failure. */
@@ -43,6 +44,20 @@ void rk_set_mode(rk_ctx *ctx, int mode);
 void rk_set_threads(rk_ctx *ctx, int threads);   /* CPU threads for packing (default 3) */
 void rk_set_max_m_tile(rk_ctx *ctx, int m);      /* rows of A per NPU task (default 1020) */
 void rk_set_max_buf_mb(rk_ctx *ctx, int mb);     /* cap NPU buffers per call; bigger GEMMs are split */
+void rk_set_split(rk_ctx *ctx, int on);          /* re-tile calls with too few tasks to use all three cores */
+
+/* Element types of the GEMM operands A, B and of the convolution's x, w for the following calls (sticky until
+ * changed). The pointer arguments are typed const float * but are read as the type set here; strides stay in
+ * elements. bf16 / fp16 operands are packed directly, without a temporary fp32 copy. */
+enum { RK_SRC_F32 = 0, RK_SRC_F16 = 1, RK_SRC_BF16 = 2 };
+void rk_set_input_types(rk_ctx *ctx, int a, int b);
+
+/* When on, a call with an inf / NaN operand returns RK_ERR_NONFINITE (nothing useful is written), and
+ * rk_stats.out_nonfinite reports a non-finite result. Both are found while packing / unpacking. */
+#define RK_ERR_NONFINITE (-2)
+/* the shape has no NPU tiling: not a hardware failure, compute it on the CPU */
+#define RK_ERR_UNSUPPORTED (-3)
+void rk_set_check_finite(rk_ctx *ctx, int on);
 
 /*
  * C = A @ B (or C += A @ B if accumulate).

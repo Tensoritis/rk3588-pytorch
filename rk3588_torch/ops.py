@@ -22,8 +22,9 @@ from typing import Optional
 
 import torch
 
-from . import wcache
-from ._lib import PRECISIONS, default_npu, npu_available
+from . import norm, wcache
+from ._lib import (PRECISIONS, SRC_BF16, SRC_F16, SRC_F32, NonFiniteInput, UnsupportedShape, default_npu,
+                   npu_available)
 
 # ---------------------------------------------------------------------------------------
 # Settings
@@ -40,12 +41,14 @@ VERIFY_TOL = {"fp16": 5e-3, "fp16_out16": 5e-3, "bf16": 3e-2, "int8": 8e-2, "fp1
 MAX_FAILURES = int(os.environ.get("RKNPU_MAX_FAILURES", "3"))
 # The NPU does not propagate inf/nan: a non-finite input element yields *finite* garbage in its
 # row (every precision, and convolutions), which would hide a diverging run or a NaN gradient.
-# So inputs are checked first (one fast reduction each) and non-finite ones go to the CPU.
+# So the library checks operands while it packs them (and results while it unpacks them), and a call
+# with a non-finite operand is computed on the CPU.
 CHECK_FINITE = os.environ.get("RKNPU_CHECK_FINITE", "1") not in ("0", "false", "no")
 
-# bf16/fp16 operands are converted to fp32 for the NPU library. An operand pair whose fp32 copy would be
-# bigger than this many MB (an LLM's 150k-row embedding / lm_head, a huge logits gradient) is processed in
-# pieces instead, so one op never makes a gigabyte-sized temporary on a 4 GB board. 0 disables the split.
+# bf16/fp16 operands are packed for the NPU straight from their own 16-bit data (no fp32 copy). A pair whose
+# packed form would still be bigger than this many MB (an LLM's 150k-row embedding / lm_head, a huge logits
+# gradient) is processed in pieces, so one op never pins a huge NPU buffer on a 4 GB board and the CPU fallback
+# never makes a gigabyte-sized fp32 temporary. 0 disables the split.
 CONVERT_MB = int(os.environ.get("RKNPU_CONVERT_MB", "128"))
 # First-use check of a new shape: a weight with more than VERIFY_MAX_ELEMS elements is checked on a strided
 # subset of VERIFY_COLS output columns (covering every tile) instead of converting all of it to fp64.
@@ -53,7 +56,7 @@ VERIFY_MAX_ELEMS = 8_000_000
 VERIFY_COLS = 4096
 VERIFY_CHUNK_ELEMS = 4_000_000
 
-_CACHEABLE = (torch.float32, torch.bfloat16, torch.float16)
+_CACHEABLE = (torch.float32, torch.bfloat16, torch.float16)      # also the dtypes the NPU path accepts
 
 _precision = os.environ.get("RKNPU_PRECISION", "fp16")
 if _precision not in PRECISIONS:
@@ -64,6 +67,8 @@ _verified = {}           # shape key -> True (ok) / False (pinned to CPU)
 _failures = 0
 _warned = set()
 _lock = threading.Lock()
+if hasattr(os, "register_at_fork"):                 # a child must not inherit a lock another thread was holding
+    os.register_at_fork(after_in_child=lambda: globals().update(_lock=threading.Lock()))
 
 _stats = {"npu_calls": 0, "cpu_calls": 0, "npu_macs": 0, "cpu_macs": 0, "npu_time": 0.0, "cpu_time": 0.0,
           "fallbacks": 0, "verified_shapes": 0, "rejected_shapes": 0}
@@ -122,15 +127,21 @@ def threshold(precision=None):
 
 def _usable(*ts):
     for t in ts:
-        if t.device.type != "cpu" or t.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        if not t.is_cpu or t.dtype not in _CACHEABLE:
             return False
-        if any(s < 0 for s in t.stride()):
+        st = t.stride()
+        if st and min(st) < 0:
             return False
     return True
 
 
 def _as_f32(t):
     return t if t.dtype == torch.float32 else t.float()
+
+
+_SRC = {torch.float32: SRC_F32, torch.float16: SRC_F16, torch.bfloat16: SRC_BF16}
+# set by _npu_gemm / _npu_conv: whether the library saw a non-finite value in the result (None: not reported)
+_last = threading.local()
 
 
 # ---------------------------------------------------------------------------------------
@@ -154,8 +165,6 @@ def _cpu_gemm(a, b, bias=None, relu=False):
 def _npu_gemm(a, b, precision, bias=None, relu=False, wkey=0):
     """a: (M,K) or (B,M,K); b: (K,N) or (B,K,N); returns fp32 (M,N) / (B,M,N), with the
     epilogue relu?(. + bias[n]) applied by the library."""
-    a = _as_f32(a)
-    b = _as_f32(b)
     if bias is not None:
         bias = _as_f32(bias).contiguous()
     batched = a.dim() == 3
@@ -171,10 +180,12 @@ def _npu_gemm(a, b, precision, bias=None, relu=False, wkey=0):
     out = torch.empty((Bt, M, N), dtype=torch.float32)
     t0 = time.perf_counter()
     with torch.profiler.record_function("rknpu::gemm"):
-        default_npu().gemm(Bt, M, N, K, a.data_ptr(), a.stride(0) if Bt > 1 else 0, a.stride(1), a.stride(2),
-                           b.data_ptr(), b.stride(0) if Bt > 1 else 0, b.stride(1), b.stride(2),
-                           out.data_ptr(), M * N, N, False, precision,
-                           bias_ptr=bias.data_ptr() if bias is not None else 0, relu=relu, wkey=wkey)
+        bad = default_npu().gemm(Bt, M, N, K, a.data_ptr(), a.stride(0) if Bt > 1 else 0, a.stride(1), a.stride(2),
+                                 b.data_ptr(), b.stride(0) if Bt > 1 else 0, b.stride(1), b.stride(2),
+                                 out.data_ptr(), M * N, N, False, precision,
+                                 bias_ptr=bias.data_ptr() if bias is not None else 0, relu=relu, wkey=wkey,
+                                 src=(_SRC[a.dtype], _SRC[b.dtype]), check_finite=CHECK_FINITE)
+    _last.out_bad = bad if CHECK_FINITE else None
     _stats["npu_time"] += time.perf_counter() - t0
     _stats["npu_calls"] += 1
     _stats["npu_macs"] += Bt * M * N * K
@@ -223,12 +234,12 @@ def _check_sample(a, b, out, precision, bias=None, relu=False):
 
 
 def _convert_bytes(a, b):
-    """Bytes of fp32 temporaries _npu_gemm would make for bf16/fp16 operands."""
-    return 4 * ((a.numel() if a.dtype != torch.float32 else 0) + (b.numel() if b.dtype != torch.float32 else 0))
+    """Bytes of the packed 16-bit form of the bf16/fp16 operands (what CONVERT_MB bounds)."""
+    return 2 * ((a.numel() if a.dtype != torch.float32 else 0) + (b.numel() if b.dtype != torch.float32 else 0))
 
 
 def _gemm_split(a, b, precision, bias, relu):
-    """Split a GEMM whose low-precision operands would need a huge fp32 copy, along the dimension that
+    """Split a GEMM whose low-precision operands are huge, along the dimension that
     shrinks the biggest one (N or M, else K, which accumulates). Each half goes back through gemm(), so
     it splits again if still too big. The pieces are not weight-cached (they are views of a weight that
     is too big to cache anyway) and are verified by their own shapes. Returns None if it can't split."""
@@ -239,8 +250,8 @@ def _gemm_split(a, b, precision, bias, relu):
         return gemm(a[0], b[0], precision, bias, relu).unsqueeze(0)
     M, K = a.shape
     N = b.shape[1]
-    ca = 4 * a.numel() if a.dtype != torch.float32 else 0
-    cb = 4 * b.numel() if b.dtype != torch.float32 else 0
+    ca = a.numel() if a.dtype != torch.float32 else 0
+    cb = b.numel() if b.dtype != torch.float32 else 0
     dims = [("n", N), ("k", K)] if cb >= ca else [("m", M), ("k", K)]
     dims.sort(key=lambda d: -d[1])
     for name, size in dims:
@@ -273,23 +284,29 @@ def gemm(a, b, precision=None, bias=None, relu=False, cache_b=None):
     if (not _enabled or macs < threshold(precision) or not _usable(a, b) or not npu_available()
             or (bias is not None and not _usable(bias))):
         return _cpu_gemm(a, b, bias, relu)
-    key = (a.dim(), tuple(a.shape), tuple(b.shape), precision, a.stride(-1) == 1, b.stride(-1) == 1)
+    key = (a.dim(), tuple(a.shape), tuple(b.shape), precision, a.stride(-1) == 1, b.stride(-1) == 1,
+           a.dtype, b.dtype)
     status = _verified.get(key)
     if status is False:
         return _cpu_gemm(a, b, bias, relu)
-    if CHECK_FINITE and not (_all_finite(a) and (bias is None or _all_finite(bias))):
+    # a and b are checked by the library while it packs them; the bias is a short vector
+    if CHECK_FINITE and bias is not None and not _all_finite(bias):
         return _cpu_gemm(a, b, bias, relu)
-    # a weight that is already in the cache was checked when it went in and hasn't changed since (the
-    # cache compares a fingerprint on every hit), so it isn't scanned again; fp32, bf16 and fp16 weights
-    # are all cacheable
-    wkey, b_ok = 0, False
+    # fp32, bf16 and fp16 weights are all cacheable
+    wkey = 0
     if cache_b and b.dim() == 2 and b.dtype in _CACHEABLE and precision != "fp16x3":
-        wkey, b_ok = wcache.lookup(b, cache_b, check=_all_finite if CHECK_FINITE else None)
-        b_ok = b_ok or wkey != 0
-    if CHECK_FINITE and not b_ok and not _all_finite(b):
-        return _cpu_gemm(a, b, bias, relu)
+        wkey = wcache.lookup(b, cache_b)[0]
+    _last.out_bad = None
     try:
         out = _npu_gemm(a, b, precision, bias, relu, wkey)
+    except NonFiniteInput:
+        if wkey:
+            wcache.discard(wkey)
+        return _cpu_gemm(a, b, bias, relu)
+    except UnsupportedShape as e:       # no NPU tiling: the CPU takes this shape from now on
+        _verified[key] = False
+        _warn_once(("unsupported", key), f"{e}; using the CPU for this shape")
+        return _cpu_gemm(a, b, bias, relu)
     except (RuntimeError, OSError) as e:
         with _lock:
             _failures += 1
@@ -300,7 +317,10 @@ def gemm(a, b, precision=None, bias=None, relu=False, cache_b=None):
             else:
                 _warn_once("fail", f"NPU GEMM failed ({e}); this call ran on the CPU")
         return _cpu_gemm(a, b, bias, relu)
-    if not _all_finite(out):
+    bad = _last.out_bad
+    if bad is None:
+        bad = not _all_finite(out)
+    if bad:
         if _all_finite(a) and _all_finite(b) and (bias is None or _all_finite(bias)):
             _verified[key] = False
             _stats["rejected_shapes"] += 1
@@ -517,21 +537,30 @@ def scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_caus
     k3 = k.reshape(-1, S, E)
     v3 = v.reshape(-1, S, Ev)
     sc = scale if scale is not None else 1.0 / math.sqrt(E)
-    scores = bmm(q3, k3.transpose(1, 2)).float() * sc                               # (B, L, S), fp32 softmax
-    if is_causal:
-        # same convention as PyTorch: top-left aligned, i.e. tril(diagonal=0) even when L != S
-        causal = torch.ones(L, S, dtype=torch.bool).tril(diagonal=0)
-        scores = scores.masked_fill(~causal, float("-inf"))
-    if attn_mask is not None:
-        m = attn_mask
-        if m.dim() > 2:
-            m = m.expand(*lead, L, S).reshape(-1, L, S)
-        scores = scores.masked_fill(~m, float("-inf")) if m.dtype == torch.bool else scores + m
-    attn = torch.softmax(scores, dim=-1)
+    scores = bmm(q3, k3.transpose(1, 2)).float()                                    # (B, L, S), fp32 softmax
+    m = attn_mask
+    if m is not None and m.dim() > 2:
+        m = m.expand(*lead, L, S).reshape(-1, L, S)
+    # one fused pass: scale, causal / attention mask and softmax, without building the mask or a second matrix
+    attn = norm.attention_softmax(scores, m, sc, is_causal, v.dtype if v.dtype in norm._DTYPES else torch.float32)
+    if attn is None:
+        attn = _attention_weights(scores, m, sc, is_causal, L, S)
     if dropout_p > 0.0:
         attn = torch.nn.functional.dropout(attn, p=dropout_p)
     out = bmm(attn.to(v.dtype), v3)                                                 # (B, L, Ev)
     return out.reshape(*lead, L, Ev)
+
+
+def _attention_weights(scores, m, sc, is_causal, L, S):
+    """softmax(sc * scores + mask) with PyTorch ops (what the fused kernel doesn't cover)."""
+    scores = scores * sc
+    if is_causal:
+        # same convention as PyTorch: top-left aligned, i.e. tril(diagonal=0) even when L != S
+        causal = torch.ones(L, S, dtype=torch.bool).tril(diagonal=0)
+        scores = scores.masked_fill(~causal, float("-inf"))
+    if m is not None:
+        scores = scores.masked_fill(~m, float("-inf")) if m.dtype == torch.bool else scores + m
+    return torch.softmax(scores, dim=-1)
 
 
 def _additive_mask(m, dtype):
@@ -785,8 +814,8 @@ def _cpu_conv(x, w, st, pd, groups=1, bias=None, relu=False):
 
 
 def _npu_conv(x, w, st, pd, precision, groups=1, bias=None, relu=False, wkey=0):
-    x = _as_f32(x).contiguous()
-    w = _as_f32(w).contiguous()
+    x = x.contiguous()
+    w = w.contiguous()
     if bias is not None:
         bias = _as_f32(bias).contiguous()
     N, C, H, W = x.shape
@@ -796,9 +825,11 @@ def _npu_conv(x, w, st, pd, precision, groups=1, bias=None, relu=False, wkey=0):
     y = torch.empty((N, O, oh, ow), dtype=torch.float32)
     t0 = time.perf_counter()
     with torch.profiler.record_function("rknpu::conv2d"):
-        default_npu().conv2d(N, C, H, W, x.data_ptr(), O, kh, kw, w.data_ptr(), st[0], st[1], pd[0], pd[1], oh, ow,
-                             y.data_ptr(), False, precision, groups=groups,
-                             bias_ptr=bias.data_ptr() if bias is not None else 0, relu=relu, wkey=wkey)
+        bad = default_npu().conv2d(N, C, H, W, x.data_ptr(), O, kh, kw, w.data_ptr(), st[0], st[1], pd[0], pd[1],
+                                   oh, ow, y.data_ptr(), False, precision, groups=groups,
+                                   bias_ptr=bias.data_ptr() if bias is not None else 0, relu=relu, wkey=wkey,
+                                   src=(_SRC[x.dtype], _SRC[w.dtype]), check_finite=CHECK_FINITE)
+    _last.out_bad = bad if CHECK_FINITE else None
     _stats["npu_time"] += time.perf_counter() - t0
     _stats["npu_calls"] += 1
     _stats["npu_macs"] += y.numel() * w.shape[1] * kh * kw
@@ -821,26 +852,32 @@ def conv(x, w, stride=1, padding=0, precision=None, groups=1, bias=None, relu=Fa
     if (not _enabled or macs < threshold(precision) or not _usable(x, w) or not npu_available()
             or not conv_supported(x, w, st, pd, 1, groups) or (bias is not None and not _usable(bias))):
         return _cpu_conv(x, w, st, pd, groups, bias, relu)
-    key = ("conv", tuple(x.shape), tuple(w.shape), st, pd, groups, precision)
+    key = ("conv", tuple(x.shape), tuple(w.shape), st, pd, groups, precision, x.dtype, w.dtype)
     status = _verified.get(key)
     if status is False:
         return _cpu_conv(x, w, st, pd, groups, bias, relu)
-    if CHECK_FINITE and not (_all_finite(x) and (bias is None or _all_finite(bias))):
+    if CHECK_FINITE and bias is not None and not _all_finite(bias):
         return _cpu_conv(x, w, st, pd, groups, bias, relu)
-    wkey, w_ok = 0, False
+    wkey = 0
     if cache_w and w.dtype in _CACHEABLE:
-        wkey, w_ok = wcache.lookup(w, cache_w, check=_all_finite if CHECK_FINITE else None)
-        w_ok = w_ok or wkey != 0
-    if CHECK_FINITE and not w_ok and not _all_finite(w):
-        return _cpu_conv(x, w, st, pd, groups, bias, relu)
+        wkey = wcache.lookup(w, cache_w)[0]
     if max(pd) > HW_PAD_MAX:
         # Hardware erratum: with 2+ rows of zero padding the first output rows of the first 16-kernel group
         # come out wrong now and then (a race at the start of a task: run to run different, never with padding
         # 0 or 1). Padding the input on the CPU and running the NPU unpadded is exact.
         x = torch.nn.functional.pad(x, (pd[1], pd[1], pd[0], pd[0]))
         pd = (0, 0)
+    _last.out_bad = None
     try:
         out = _npu_conv(x, w, st, pd, precision, groups, bias, relu, wkey)
+    except NonFiniteInput:
+        if wkey:
+            wcache.discard(wkey)
+        return _cpu_conv(x, w, st, pd, groups, bias, relu)
+    except UnsupportedShape as e:
+        _verified[key] = False
+        _warn_once(("unsupported", key), f"{e}; using the CPU for this shape")
+        return _cpu_conv(x, w, st, pd, groups, bias, relu)
     except (RuntimeError, OSError) as e:
         with _lock:
             _failures += 1
@@ -851,7 +888,9 @@ def conv(x, w, stride=1, padding=0, precision=None, groups=1, bias=None, relu=Fa
             else:
                 _warn_once("fail", f"NPU conv failed ({e}); this call ran on the CPU")
         return _cpu_conv(x, w, st, pd, groups, bias, relu)
-    bad = not _all_finite(out)
+    bad = _last.out_bad
+    if bad is None:
+        bad = not _all_finite(out)
     if bad or VERIFY == "always" or (VERIFY == "first" and status is None):
         ok = not bad
         if ok:   # check a few output channels of the first, middle and last image against fp64

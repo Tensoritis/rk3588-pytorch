@@ -44,8 +44,11 @@ optimizer.step()                       # everything else stays on the CPU
 | 🧱 **Linear, conv, attention** | `Linear`, native NPU `Conv1d`/`Conv2d`/`Conv3d`/`ConvTranspose2d` (incl. grouped, dilated, all padding modes), n-ary `einsum` (with `...`), fused NEON `BatchNorm`, attention, `nn.MultiheadAttention` / `nn.Transformer*`, `bmm`, `torch.compile` |
 | 🧪 **17 architectures tested** | GPT, Llama-style (RoPE, GQA, SwiGLU), ViT, BERT, seq2seq Transformer, ResNet-18, MobileNet, UNet, DCGAN, TCN, LSTM/GRU, VAE, DLRM, GNN, CLIP-style: all train with CPU-matching gradients (`tests/test_zoo.py`) |
 | 🪶 **Depthwise conv** | NEON CPU kernels replace PyTorch's slow depthwise backward: MobileNet 1.50x → 2.23x |
-| 🔁 **LSTM / GRU** | after `convert()`: input projections, W_hh gradients and large recurrent steps on the NPU, 1.4-5.8x per layer |
+| 💬 **Token-by-token and batch-1 speed** | a NEON kernel for small-batch matmuls (fp32, bf16, fp16): LLM decoding 2.3x (bf16: 6x) faster than plain PyTorch |
+| 🔁 **LSTM / GRU** | under `npu_mode()` or after `convert()`: native recurrence, forward and backward, plus the cells; a Conv1d + GRU model trains 3.4x and infers about 6-7x faster than plain PyTorch |
 | 🔗 **Fused bias + ReLU** | added while the NPU output is unpacked; a ReLU with no bias runs in the NPU's own DPU stage |
+| 🧮 **Fused CPU kernels** | LayerNorm, GroupNorm, softmax, log-softmax, cross-entropy, attention softmax, SGD / Adam / AdamW: NEON, multi-threaded, fp32 and bf16 |
+| 🚀 **Inference rewrite** | `optimize_for_inference(model, example)`: BatchNorm folding and ReLU fusion, proven safe by tracing and checked against the original |
 | 🧊 **Weight cache** | frozen or unchanged weights (LoRA, eval, inference) are converted for the NPU once: 5.5× faster MLP inference |
 | 🛟 **Can't make things worse** | NPU errors, wrong results and NaNs fall back to the CPU automatically; small ops stay on the CPU |
 | 🩺 **Tells you if it's worth it** | `doctor` checks your setup, `compare()` measures your model and recommends a precision |
@@ -117,6 +120,72 @@ Other entry points: `rk3588_torch.convert(model)` swaps `nn.Linear`, `nn.Conv1d`
 `Linear`/`Conv` -> `ReLU` pair into one fused NPU call (state_dict keys don't change).
 `rk3588_torch.wcache.info()` shows the weight cache, and the CLI has
 `python -m rk3588_torch bench` and `python -m rk3588_torch calibrate`.
+
+### Faster optimizer steps
+
+```python
+opt = rk3588_torch.optim.AdamW(model.parameters(), lr=3e-4)   # drop-in for torch.optim.AdamW
+# or convert one you already have (before creating its LR scheduler)
+rk3588_torch.optim.accelerate(opt)
+```
+
+Same arguments, update rules and `state_dict` as `torch.optim`, so checkpoints move both ways. Anything the
+kernel doesn't cover (amsgrad, float64, sparse gradients, ...) runs PyTorch's own step.
+
+Measured (3 threads): PyTorch's default CPU optimizers are 1.4-6x slower than the fused paths here. Against
+`torch.optim.*(fused=True)`, which is already limited by memory bandwidth, these are about even for large fp32
+models and 1.1-1.3x faster for bf16 Adam / AdamW on large tensors. For many small tensors (a LoRA-style list of 96
+adapters) these took 3.3-5.7 ms in every case, while `fused=True` varied from 2.8 to 12 ms between cases and runs:
+sometimes faster than this, often 2x slower. If you'd rather not change classes, `fused=True` on the stock
+optimizer already gets most of the gain.
+
+### Faster inference
+
+```python
+fast = rk3588_torch.optimize_for_inference(model, example_inputs=x)
+with torch.inference_mode(), rk3588_torch.npu_mode():
+    y = fast(x)
+```
+
+This folds every BatchNorm into the convolution or linear layer before it, swaps in the NPU modules, and runs ReLUs in
+the NPU output stage, including `self.relu(self.bn(self.conv(x)))` written outside `nn.Sequential`. With
+`example_inputs` it traces the model and only rewrites a layer when the data flow shows it's safe: a shared
+`self.relu`, residual reads of an intermediate, tied weights and layers reused without their BatchNorm are left
+alone. The result is compared with the original on the example, and the rewrite is dropped if they differ.
+Without an example, only neighbours inside `nn.Sequential` are fused.
+
+### Chatbots, agents, streaming and serving one request at a time
+
+PyTorch's aarch64 builds are very slow at matmuls with only a few rows: `F.linear` of one 576-wide row by a
+1536 x 576 weight takes over 1 ms, and bf16 / fp16 weights are first copied to fp32. That is every layer of
+token-by-token generation, every RNN step and every single-request inference. Under `torch.inference_mode()` (or
+`no_grad`) `npu_mode()` and converted modules send these to the library's NEON kernel instead; nothing changes in
+your code. `nn.LSTM`, `nn.GRU`, `nn.LSTMCell` and `nn.GRUCell` run their recurrence natively, with or without
+gradients.
+
+Whole workloads on a Rock 5B (4 PyTorch threads, median ms, `bench/bench_workloads.py`):
+
+| Workload | PyTorch | 0.5.0 | 0.6.0 |
+|---|---:|---:|---:|
+| LLM decode, one token (8-layer Llama-style, fp32) | 77 | 95 | **34** |
+| LLM decode, one token (bf16) | 198 | 119 | **31** |
+| Conv1d + bidirectional GRU, one clip † | 218 | 277 | **31-36** |
+| Conv1d + bidirectional GRU, training step | 758 | 703 | **223** |
+| MobileNetV2, one 160/224 px image | 67 | 77 | **66** |
+| MobileNetV2, training step | 807 | 800 | **724** |
+| Recommender, one request | 2.5 | 4.6 | 2.5 |
+| ViT, one image † | 165 | 99 | **~96** |
+
+† The 0.6.0 figure is from earlier, shorter runs at the shipped fp32 row limit (64, `RKNPU_CPUMM_MAX_ROWS`), so it
+is less directly comparable with the other columns. The other rows come from a longer-timed matrix run while that
+limit was 256; single-row requests and training steps are not expected to depend on it.
+
+LLM prefill, LoRA fine-tuning, ViT training and recommender training are about the same as in 0.5.0 (all ahead of
+plain PyTorch). Both library columns use `rk3588_torch.enable()`; the inference rows other than the LLM also use
+`optimize_for_inference()`.
+
+**Multiprocessing:** a forked child (`DataLoader` workers, `multiprocessing`) now opens its own NPU handle. Before
+0.6.0 it hung on its first multi-threaded kernel if the parent had already used the library.
 
 ## Benchmarks
 
@@ -242,7 +311,7 @@ more (Llama-style 1.99x, GPT 1.82x) and DCGAN reaches 4.2x.
 ResNet-18's large gradient error is what fp16 itself does to it at batch 16 (the CPU run with fp16-rounded
 operands differs from fp32 by the same 1e-1); use bf16 or fp16x3 if that matters. Depthwise convolutions run in
 the library's NEON CPU kernels (PyTorch's own depthwise backward is several times slower). The LSTM/GRU rows use
-`convert()`, which swaps in the NPU recurrent layers; with `npu_mode()` alone they were 1.17x and 1.22x.
+`convert()`, which swaps in the NPU recurrent layers; since 0.6.0 `npu_mode()` alone takes the same path.
 `python tests/diag_zoo.py <model>` prints the per-parameter error and a profile for any of them.
 
 ## Precisions
@@ -301,6 +370,45 @@ speed: its CPU-side splitting outweighs the NPU gain at these layer sizes.
 `tests/test_precision.py` checks every mode (60 checks, all passing), and
 `bench/bench_precision.py` produces the table above.
 
+### Per-architecture, end to end
+
+`bench/bench_arch.py`: one AdamW training step and one inference call, before and after version 0.5.0
+(Rock 5B, 3 threads, `npu-llm` service idle in the background).
+
+| Model | Training step 0.4 → 0.5 | Inference 0.4 → 0.5 |
+|---|---:|---:|
+| MLP with BatchNorm (batch 256) | 106 → **69 ms** | about the same (~9 ms, small enough that the CPU is as fast) |
+| ResNet-18 (7×7 stem, 128 px train, 224 px infer) | 584 → **486 ms** | 89 → **50-60 ms** (0.4 disabled the NPU on the stem) |
+| GPT, 4 × 512, vocab 8000, 256 tokens | 919 → **865 ms** | 84 → **77 ms** (both slow to ~115-120 ms when Linux moves PyTorch's threads) |
+| Diffusion UNet (GroupNorm, SiLU) | 487 → **423 ms** | 62-67 → 61 ms (one run in three at 97 ms) |
+
+All losses match pure PyTorch to 4 digits. CPU timings on this big.LITTLE chip move by up to 40% with thread
+placement; `taskset -c 4-7` helps if you need stable numbers.
+
+**Engine** (`bench/bench_engine.py`): re-tiling small GEMMs so all three NPU cores work, plus native bf16 packing:
+
+| GEMM (M × K × N) | fp32 0.4 → 0.5 | bf16 0.4 → 0.5 |
+|---|---:|---:|
+| 32 × 1024 × 4096 | 8.6 → 5.9 ms | 16.7 → 5.5 ms |
+| 32 × 4096 × 4096 | 27.9 → 20.5 ms | 42.6 → 20.8 ms |
+| 1 × 4096 × 4096 | 30.5 → 19.2 ms | 35.2 → 19.6 ms |
+| 128 × 4096 × 4096 | 30.5 → 25.2 ms | 43.2 → 25.0 ms |
+
+Convolutions 0.4 could already run are 1.1-3.5x faster (256→256 3×3 at 14 px: 3.0 → 1.35 ms fp32). Shapes that 0.4 rejected (wide
+feature maps, the ResNet stem) now run on the NPU. With 12 weights cycling over a cache that holds 5, a pass takes
+90 ms instead of 200 ms uncached (0.4: 450 ms, see the cache fix below).
+
+**CPU kernels** (`bench/bench_kernels.py`), used only above the size where they beat PyTorch:
+
+| Kernel | Used from (elements) | Speedup on large tensors |
+|---|---:|---|
+| LayerNorm | 64K | 2-4× forward and backward |
+| GroupNorm / InstanceNorm | 256K | 1.3-3.8× (about even for some bf16 shapes) |
+| cross-entropy | 256K | 2-3× forward, 1.2-2× backward |
+| log-softmax | 256K | 1.5-2.8× |
+| softmax | 1M | 1.0-1.7× forward; backward roughly even |
+| attention softmax (NPU attention path) | 32K | causal attention 1.1-2× end to end; no consistent change otherwise |
+
 ## Fine-tuning large models
 
 LoRA and full fine-tuning of language models use a few things the small examples above don't:
@@ -328,11 +436,11 @@ LoRA and full fine-tuning of language models use a few things the small examples
   `rk3588_torch.checkpoint`): reentrant checkpointing returns no gradients unless an input requires
   grad, which an embedding lookup's input never does.
 * **The weight cache has a size.** Every frozen weight you reuse needs its packed copy in NPU memory
-  (`RKNPU_WCACHE_MB`, default 256). A 24-layer model has far more than that, so every step evicts and
-  re-packs most of them; the library warns once when that happens. `rk3588_torch.wcache.info()` shows
-  the estimate (`packed_estimate_mb` against `cap_mb`). Raise the cap if the board has memory to spare, but only to cover the whole estimate: with least-recently-used
-  eviction a loop that cycles through every layer gets no hits from a cache that holds only part of them
-  (Qwen2.5-0.5B needs about 1344 MB; at 640 MB the hit and miss counts and the step time were unchanged).
+  (`RKNPU_WCACHE_MB`, default 256). When they don't all fit, the cache keeps a stable subset: an entry is only
+  evicted for a weight that has been requested twice since that entry was last used. A loop over every layer
+  therefore hits roughly capacity / working set of the time, where plain least-recently-used eviction
+  (`RKNPU_WCACHE_POLICY=lru`) would never hit. The library warns once when this happens;
+  `rk3588_torch.wcache.info()` shows `packed_estimate_mb` against `cap_mb`.
 * **Every new input shape is checked once.** The first call with a new GEMM shape is verified against
   the CPU on a few rows (huge weights are checked on a strided sample of columns), so variable sequence
   lengths pay that cost per length. Padding to a few fixed lengths keeps the number of shapes small.
@@ -486,6 +594,12 @@ Things that had to be discovered to make this work on a current kernel/driver:
 | `csrc/rknpu_uapi.h` | ioctl structs matching the rknpu 0.9.8 driver |
 | `rk3588_torch/ops.py` | guarded NPU ops, custom ops with autograd, conv / conv1d / conv_transpose2d, einsum, attention |
 | `rk3588_torch/mode.py` | `npu_mode()` op router, `convert()` (with ReLU fusion), the `NPU*` modules |
+| `rk3588_torch/norm.py`, `optim.py`, `inference.py` | fused normalization / softmax / loss kernels, fused optimizers, `optimize_for_inference()` |
+| `csrc/rknpu_norm.c`, `rknpu_optim.c` | their NEON kernels |
+| `csrc/rknpu_cpumm.c`, `rk3588_torch/fastmm.py` | small-batch NEON matmul and the LSTM / GRU recurrence |
+| `tests/test_native.py` | GEMM / conv in every dtype and layout, core re-tiling, wide convolutions, non-finite handling |
+| `tests/test_norm.py`, `tests/test_optim.py`, `tests/test_inference.py`, `tests/test_wcache.py` | the new kernels, optimizers and inference rewrite vs PyTorch; cache accounting and admission |
+| `bench/bench_arch.py`, `bench_engine.py`, `bench_kernels.py` | per-architecture end to end; engine A/B; CPU kernels and optimizers vs PyTorch |
 | `rk3588_torch/wcache.py` | packed-weight cache policy (when a weight counts as unchanged) |
 | `rk3588_torch/tools.py` | `compare()` and `profile()` |
 | `rk3588_torch/doctor.py`, `calibrate.py`, `__main__.py` | `python -m rk3588_torch doctor / calibrate / bench / info` |
@@ -499,6 +613,9 @@ Things that had to be discovered to make this work on a current kernel/driver:
 | `tests/test_robust.py` | Fallbacks, verification, batching, attention, `convert()`, `torch.compile`, tools |
 | `tests/test_zoo.py` | 17 architectures: one training step CPU vs NPU, gradient error vs the precision's own error, speed (`--fake` runs without an NPU) |
 | `tests/diag_zoo.py` | per-parameter gradient error and a profile for one zoo model |
+| `tests/test_cpumm.py` | small-batch NEON matmul (every tail size, strides, bf16/fp16, NaN/inf), routing, native LSTM/GRU and cells with all gradients |
+| `tests/test_fork.py` | forked children and `DataLoader` workers after the parent used the library |
+| `bench/bench_workloads.py`, `bench/bench_cpumm.py` | LLM decode / prefill, LoRA, MobileNet, ViT, audio, recommender; small-batch matmul against PyTorch |
 | `tests/test_rnn.py` | NPU LSTM/GRU after `convert()` vs PyTorch: outputs, final states, all gradients (multi-layer, bidirectional, initial states) |
 | `tests/test_wgrad.py` | conv weight gradient: copy and copy-free batched paths vs PyTorch (strides, padding, bias, groups, bf16, chunking) |
 | `tests/test_dwconv.py` | depthwise conv kernels vs PyTorch: kernel sizes, strides, "same"/asymmetric padding, bf16, conv1d, routing, speed |
@@ -510,7 +627,7 @@ Things that had to be discovered to make this work on a current kernel/driver:
 | `bench/bench_wgrad.py` | conv weight gradient, copy vs copy-free batched path, per layer shape |
 | `bench/bench_convpack.py` | where a native NPU conv spends its time: pack / NPU / unpack (pack + unpack are 39-63% of a call) |
 | `bench/prof_copies.py` | which `copy_` / `im2col` calls dominate a training step, grouped by shape |
-| `bench/bench_rnn.py` | LSTM/GRU training step: PyTorch vs NPU input projections, with and without the per-step recurrent GEMM on the NPU |
+| `bench/bench_rnn.py` | LSTM/GRU training step: PyTorch vs the library, with and without the per-step recurrent GEMM on the NPU |
 | `bench/bench_eltwise.py` | CPU cost of the element-wise ops of a training step (GELU, norms, softmax, ...) |
 | `bench/bench_layouts.py` | time breakdown (pack / sync / NPU / unpack) of a linear layer's three training GEMMs |
 | `bench/bench_new_ops.py` | fusion, weight cache (inference, LoRA), conv_transpose2d, grouped conv, conv1d, einsum |
@@ -558,7 +675,14 @@ experimenting:
 | `RKNPU_CPU_UPCAST` | `1` | compute small bf16/fp16 matmuls, linears and attention that stay on the CPU in fp32 (the A76 has no bf16 arithmetic); `0` = leave them to PyTorch |
 | `RKNPU_DUTY` | `1.0` | share of wall time the NPU path may be busy (0.05 to 1); below 1 every NPU call is followed by a proportional pause, for supplies that brown out under sustained load. Also `rk3588_torch.set_duty()` |
 | `RKNPU_WCACHE` | `1` | `0` turns off the packed-weight cache |
-| `RKNPU_WCACHE_MB` | `256` | NPU memory for cached weights (least recently used are evicted) |
+| `RKNPU_WCACHE_MB` | `256` | NPU memory for cached weights |
+| `RKNPU_WCACHE_POLICY` | `scan` | `scan`: keep a stable subset when the weights don't fit; `lru`: plain least-recently-used |
+| `RKNPU_SPLIT` | `1` | re-tile GEMMs with fewer than three NPU tasks so all three cores work (`RKNPU_SPLIT_MIN_MACS`, 4M: smallest GEMM re-tiled) |
+| `RKNPU_NORM` | `1` | fused LayerNorm / GroupNorm / softmax / cross-entropy / attention-softmax kernels (`RKNPU_NORM_MIN` overrides the per-op size thresholds) |
+| `RKNPU_OPTIM` | `1` | `0`: `rk3588_torch.optim` classes run PyTorch's own step |
+| `RKNPU_CPUMM` | `1` | `0`: no NEON small-batch matmul; `RKNPU_CPUMM_MAX_ROWS` (64) is the most fp32 rows it takes |
+| `RKNPU_RNN` | `1` | `0`: `npu_mode()` leaves `nn.LSTM` / `nn.GRU` / the cells to PyTorch |
+| `RKNPU_RNN_NATIVE` | `1` | `0`: run the LSTM / GRU recurrence in the Python loop instead of the C kernel |
 | `RKNPU_LOCK` | `1` | serialize NPU use across processes that use this library (`/tmp/rk3588_torch.lock`) |
 | `RKNPU_TIMEOUT_MS` | `3000` | per-job timeout before the driver resets the NPU |
 | `RKNPU_DEV` | auto | NPU device node (default: the DRM card named `rknpu`) |
@@ -574,7 +698,7 @@ In Python: `set_precision()`, `set_enabled()`, `release()` (free NPU buffers), `
 | Kernel driver | vendor `rknpu` 0.9.8 (Armbian 6.12, patched build) | other 0.9.x vendor builds (`doctor` reports the version) | mainline `rocket` driver (different uAPI) |
 | OS | Armbian 25.11 (Ubuntu 24.04) | any aarch64 Linux with the driver | |
 | PyTorch | 2.15 CPU wheel | 2.4 or newer | |
-| Ops on the NPU | `linear`, `matmul`/`mm`/`bmm`/`addmm`/`baddbmm`, `einsum` (any number of operands, `...` allowed), `conv1d`/`conv2d`/`conv3d`/`conv_transpose2d` (incl. grouped and dilated; zero padding incl. `"same"`; `convert()` also handles reflect/replicate/circular padding modes), `scaled_dot_product_attention` | | depthwise conv and training-mode `BatchNorm` (library NEON kernels), LSTM/GRU gate math (run on the CPU) |
+| Ops on the NPU | `linear`, `matmul`/`mm`/`bmm`/`addmm`/`baddbmm`, `einsum` (any number of operands, `...` allowed), `conv1d`/`conv2d`/`conv3d`/`conv_transpose2d` (incl. grouped and dilated; zero padding incl. `"same"`; `convert()` also handles reflect/replicate/circular padding modes), `scaled_dot_product_attention` | | depthwise conv and training-mode `BatchNorm` (library NEON kernels), small-batch matmuls and the LSTM/GRU recurrence (library NEON kernels) |
 | Tensors | CPU `float32`, `float16`, `bfloat16` | | CUDA / other devices, integer tensors (left to PyTorch) |
 
 On a non-RK3588 machine the package still installs and everything runs on the CPU, which
@@ -638,7 +762,10 @@ shape; `RKNPU_VERIFY=always` checks every call if you want to be certain.
   range, not precision). Use `fp16x3` where fp32 accuracy matters, and treat `int8`
   as experimental for training.
 * Only GEMM-shaped work runs on the NPU; elementwise ops, norms, softmax, pooling and
-  the optimizer stay on the CPU, so small models gain less.
+  the optimizer stay on the CPU (several through fused NEON kernels), so small models gain less.
+* The weight and the activations of a matmul must stay within the fp16 / bf16 range after one power-of-two
+  scale each. Operands mixing extreme magnitudes (around 1e36 together with 1e-36) can come out wrong;
+  the first-call check is what catches that.
 * Convolutions: `convert()`d modules with a non-zero `padding_mode` pad on the CPU first, then convolve on the NPU. The native NPU convolution takes
   feature maps from 5 to 2047 rows/columns; anything else with `groups=1` (smaller maps, longer
   sequences, padding over 15, dilation with an odd stride) runs as unfold + one NPU GEMM if the
@@ -647,10 +774,10 @@ shape; `RKNPU_VERIFY=always` checks every call if you want to be certain.
   wastes less than 8×); `conv3d` is rewritten as a 2-D convolution over `kd*C` channels (groups=1, input must fit `RKNPU_IM2COL_MAX_MB`; otherwise PyTorch's), and depthwise convolutions (dilation 1) run in the
   library's NEON CPU kernels (`RKNPU_DWCONV=0`: PyTorch's). 7×7 stems on
   3-channel images gain little (the NPU works on 32-channel blocks).
-* `nn.LSTM` / `nn.GRU` use the NPU only after `convert()` (under `npu_mode()` alone they are PyTorch's fused
-  CPU kernels). `convert()` puts the input projections of all timesteps in one NPU GEMM per layer and
-  direction, the W_hh weight gradient in another, and the per-step `h @ W_hh` on the NPU when a step has
-  ≥ 30M multiply-adds (`RKNPU_RNN_REC_NPU=auto|1|0`, `RKNPU_RNN_REC_MACS`); the gate math stays on the CPU.
+* `nn.LSTM` / `nn.GRU` (under `npu_mode()` or after `convert()`) put the input projections of all timesteps in one
+  GEMM per layer and direction and the W_hh weight gradient in another (on the NPU when big enough). The recurrence
+  is a native CPU loop; steps of ≥ 30M multiply-adds run `h @ W_hh` on the NPU instead
+  (`RKNPU_RNN_REC_NPU=auto|1|0`, `RKNPU_RNN_REC_MACS`).
   `PackedSequence` inputs, `proj_size` and unbatched inputs fall back to PyTorch.
 * `einsum`: contracted pairwise left to right; repeated indices within one operand and broadcasting
   of size-1 dims are left to PyTorch.

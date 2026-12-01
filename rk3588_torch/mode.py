@@ -4,10 +4,11 @@
         loss = model(x).sum()
         loss.backward()
 
-Inside the context, F.linear, matmul / mm / bmm / addmm / baddbmm, torch.einsum (any operand count, `...`, implicit output), F.scaled_dot_product_attention, F.multi_head_attention_forward (nn.MultiheadAttention,
+Inside the context, F.linear, nn.LSTM / nn.GRU and their cells, matmul / mm / bmm / addmm / baddbmm, torch.einsum (any operand count, `...`, implicit output), F.scaled_dot_product_attention, F.multi_head_attention_forward (nn.MultiheadAttention,
 nn.Transformer*), F.conv1d / F.conv2d / F.conv3d and F.conv_transpose2d
-on CPU float tensors run on the NPU (forward and backward); every other op stays on the
-CPU. Convolutions use the NPU's native convolution engine (dilated ones via space-to-batch; grouped convolutions
+on CPU float tensors run on the NPU (forward and backward). LayerNorm, GroupNorm, InstanceNorm, softmax,
+log-softmax, cross-entropy, GELU, SiLU, RMSNorm and training BatchNorm use fused multi-threaded NEON kernels;
+every other op is PyTorch's own. Convolutions use the NPU's native convolution engine (dilated ones via space-to-batch; grouped convolutions
 when the groups aren't too thin; depthwise ones run in the library's NEON CPU kernels). Biases are added in the
 NPU library's output stage. If no NPU is available everything simply runs on the CPU.
 """
@@ -19,7 +20,7 @@ import torch
 import torch.nn.functional as F
 from torch.overrides import TorchFunctionMode
 
-from . import bnorm, eltwise, ops, rnn
+from . import bnorm, eltwise, fastmm, norm, ops, rnn
 
 _MM_FUNCS = {torch.mm, torch.Tensor.mm, torch.matmul, torch.Tensor.matmul, torch.Tensor.__matmul__}
 _BMM_FUNCS = {torch.bmm, torch.Tensor.bmm}
@@ -56,6 +57,63 @@ def _rms(args, kw):
 _ELTWISE = {F.gelu: _gelu, F.silu: _silu}
 if hasattr(F, "rms_norm"):
     _ELTWISE[F.rms_norm] = _rms
+
+
+def _bound(sig, impl):
+    """A route for a function whose (name, default) parameters are `sig`: bind, then call the kernel."""
+    names = [n for n, _ in sig]
+
+    def route(args, kw):
+        if len(args) > len(names):
+            return None
+        a = dict(zip(names, args))
+        for k, v in kw.items():
+            if k in a or k not in names:
+                return None
+            a[k] = v
+        full = [a.get(n, d) for n, d in sig]
+        if any(v is _REQUIRED for v in full) or not isinstance(full[0], torch.Tensor):
+            return None
+        return impl(*full)
+    return route
+
+
+_REQUIRED = object()
+_R = _REQUIRED
+
+
+_RNN_FUNCS = {torch.lstm: (rnn.functional_rnn, "lstm"), torch.gru: (rnn.functional_rnn, "gru"),
+              torch.lstm_cell: (rnn.functional_cell, "lstm"), torch.gru_cell: (rnn.functional_cell, "gru")}
+
+
+def _norm_routes():
+    """Fused CPU kernels for the normalizations, the softmax family and cross-entropy (rk3588_torch/norm.py)."""
+    softmax = _bound([("input", _R), ("dim", None), ("_stacklevel", 3), ("dtype", None)],
+                     lambda x, d, _s, t: norm.softmax(x, d, t))
+    log_softmax = _bound([("input", _R), ("dim", None), ("_stacklevel", 3), ("dtype", None)],
+                         lambda x, d, _s, t: norm.log_softmax(x, d, t))
+    tsoftmax = _bound([("input", _R), ("dim", None), ("dtype", None)], norm.softmax)
+    tlog_softmax = _bound([("input", _R), ("dim", None), ("dtype", None)], norm.log_softmax)
+    table = {
+        F.layer_norm: _bound([("input", _R), ("normalized_shape", _R), ("weight", None), ("bias", None),
+                              ("eps", 1e-5)], norm.layer_norm),
+        F.group_norm: _bound([("input", _R), ("num_groups", _R), ("weight", None), ("bias", None), ("eps", 1e-5)],
+                             norm.group_norm),
+        F.instance_norm: _bound([("input", _R), ("running_mean", None), ("running_var", None), ("weight", None),
+                                 ("bias", None), ("use_input_stats", True), ("momentum", 0.1), ("eps", 1e-5)],
+                                norm.instance_norm),
+        F.softmax: softmax, F.log_softmax: log_softmax,
+        torch.softmax: tsoftmax, torch.Tensor.softmax: tsoftmax,
+        torch.log_softmax: tlog_softmax, torch.Tensor.log_softmax: tlog_softmax,
+        F.cross_entropy: _bound([("input", _R), ("target", _R), ("weight", None), ("size_average", None),
+                                 ("ignore_index", -100), ("reduce", None), ("reduction", "mean"),
+                                 ("label_smoothing", 0.0)], norm.cross_entropy),
+    }
+    return table
+
+
+_NORM = _norm_routes()
+_RELU = {F.relu, torch.relu, torch.Tensor.relu, F.relu_, torch.relu_, torch.Tensor.relu_}
 
 
 _UPCAST_FUNCS = (_MM_FUNCS | _BMM_FUNCS | _ADDMM_FUNCS | _BADDBMM_FUNCS | _EINSUM | {F.linear}
@@ -105,6 +163,10 @@ def _upcast_call(func, args, kwargs, force=False):
 
 
 _BACKWARD_FUNCS = (torch.Tensor.backward, torch.autograd.backward)
+# every function NPUMode does something with; all others go straight through
+_ROUTED = frozenset(set(_BACKWARD_FUNCS) | _UPCAST_FUNCS | set(_NORM) | _RELU | set(_ELTWISE)
+                    | {F.batch_norm, F.multi_head_attention_forward, F.conv1d, F.conv2d, F.conv3d,
+                       F.conv_transpose2d} | set(_RNN_FUNCS))
 _bw = threading.local()
 _orig_engine_run = None
 
@@ -182,6 +244,8 @@ class NPUMode(TorchFunctionMode):
         return super().__exit__(*exc)
 
     def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func not in _ROUTED:         # almost every call: get out of the way (this runs on each tensor access)
+            return func(*args, **kwargs) if kwargs else func(*args)
         kwargs = kwargs or {}
         if func in _BACKWARD_FUNCS:
             return _run_backward_in_mode(self, func, args, kwargs)
@@ -196,6 +260,15 @@ class NPUMode(TorchFunctionMode):
         return func(*args, **kwargs)
 
     def _route(self, func, args, kwargs):
+        if func in _NORM:
+            return _NORM[func](args, kwargs) if norm.ENABLED and not norm.in_native() else None
+        if func in _RELU and args and relu_applied(args[0]):
+            return args[0]              # the producing layer already applied this ReLU in its output stage
+        if norm.in_native():
+            return None
+        if func in _RNN_FUNCS:
+            impl, cell = _RNN_FUNCS[func]
+            return impl(cell, args, kwargs) if rnn.ROUTE else None
         if func in _ELTWISE and eltwise.ENABLED:
             return _ELTWISE[func](args, kwargs)
         if func is F.batch_norm and bnorm.ENABLED:
@@ -211,12 +284,14 @@ class NPUMode(TorchFunctionMode):
             if _tensors_ok(x, w) and (b is None or _tensors_ok(b)) and x.dim() >= 1 and w.dim() == 2:
                 if _big_enough(x.numel() // max(x.shape[-1], 1) * w.shape[0] * w.shape[1]):
                     return ops.linear(x, w, b)
+                return fastmm.linear(x, w, b)           # too small for the NPU: NEON, for a few rows
             return None
         if self.matmul and func in _MM_FUNCS and not kwargs and len(args) == 2:
             a, b = args
             if _tensors_ok(a, b) and a.dim() >= 2 and b.dim() >= 2:
                 if _big_enough(a.numel() // max(a.shape[-1], 1) * b.shape[-1] * a.shape[-1]):
                     return ops.matmul(a, b)
+                return fastmm.matmul(a, b)
             return None
         if self.matmul and func in _BMM_FUNCS and not kwargs and len(args) == 2:
             a, b = args
@@ -376,11 +451,41 @@ class NPULinear(torch.nn.Linear):
         act = "relu" if self.fused_relu else None
         if (ops._enabled and ops._usable(x, self.weight) and (self.bias is None or ops._usable(self.bias))
                 and x.numel() // max(x.shape[-1], 1) * self.weight.shape[0] * self.weight.shape[1] >= ops.threshold()):
-            return ops.linear(x, self.weight, self.bias, act)
-        y = _upcast_call(F.linear, (x, self.weight, self.bias), {})
+            y = ops.linear(x, self.weight, self.bias, act)
+            return mark_relu(y) if self.fused_relu else y
+        y = None
+        if ops._enabled:
+            with torch._C.DisableTorchFunction():
+                if ops._usable(x, self.weight):
+                    y = fastmm.linear(x, self.weight, self.bias)
+        if y is None:
+            y = _upcast_call(F.linear, (x, self.weight, self.bias), {})
         if y is None:
             y = F.linear(x, self.weight, self.bias)
-        return F.relu(y) if self.fused_relu else y
+        return mark_relu(F.relu(y)) if self.fused_relu else y
+
+
+def mark_relu(y):
+    """Record that y is the output of a ReLU, so that a following (redundant) ReLU can be skipped: set on the
+    outputs of layers with a fused ReLU. The mark is dropped by any in-place change (version counter)."""
+    if not y.is_inference():
+        y._rk_relu = y._version
+    else:
+        y._rk_relu = -1
+    return y
+
+
+def relu_applied(x):
+    v = getattr(x, "_rk_relu", None)
+    return v is not None and v == (-1 if x.is_inference() else x._version)
+
+
+class _ReusableReLU(torch.nn.ReLU):
+    """An nn.ReLU that convert() / optimize_for_inference() share between fused and unfused call sites (e.g. a
+    ResNet block's self.relu): it does nothing for a tensor whose ReLU the producing layer has applied."""
+
+    def forward(self, x):
+        return x if relu_applied(x) else super().forward(x)
 
 
 class NPUConv2d(torch.nn.Conv2d):
@@ -388,6 +493,10 @@ class NPUConv2d(torch.nn.Conv2d):
     fused_relu = False
 
     def forward(self, x):
+        with torch._C.DisableTorchFunction():         # decided here: don't let npu_mode() decide it all again
+            return self._forward(x)
+
+    def _forward(self, x):
         if ops._enabled and ops._usable(x, self.weight) and x.dim() == 4:
             xin, pad = x, self.padding
             if self.padding_mode != "zeros":       # reflect / replicate / circular: pad on the CPU, convolve unpadded
@@ -395,9 +504,9 @@ class NPUConv2d(torch.nn.Conv2d):
             y = ops.conv2d(xin, self.weight, self.bias, self.stride, pad, self.dilation, self.groups,
                            "relu" if self.fused_relu else None)
             if y is not None:
-                return y
+                return mark_relu(y) if self.fused_relu else y
         y = super().forward(x)
-        return F.relu(y) if self.fused_relu else y
+        return mark_relu(F.relu(y)) if self.fused_relu else y
 
 
 class NPUConv1d(torch.nn.Conv1d):
@@ -405,6 +514,10 @@ class NPUConv1d(torch.nn.Conv1d):
     fused_relu = False
 
     def forward(self, x):
+        with torch._C.DisableTorchFunction():
+            return self._forward(x)
+
+    def _forward(self, x):
         if ops._enabled and ops._usable(x, self.weight):
             xin, pad = x, self.padding
             if self.padding_mode != "zeros":
@@ -412,9 +525,9 @@ class NPUConv1d(torch.nn.Conv1d):
             y = ops.conv1d(xin, self.weight, self.bias, self.stride, pad, self.dilation, self.groups,
                            "relu" if self.fused_relu else None)
             if y is not None:
-                return y
+                return mark_relu(y) if self.fused_relu else y
         y = super().forward(x)
-        return F.relu(y) if self.fused_relu else y
+        return mark_relu(F.relu(y)) if self.fused_relu else y
 
 
 class NPUConv3d(torch.nn.Conv3d):
@@ -487,10 +600,13 @@ class _FusedReLU(torch.nn.Module):
         return "fused into the previous layer"
 
 
-_SWAP = {torch.nn.Linear: NPULinear, torch.nn.Conv2d: NPUConv2d, torch.nn.Conv1d: NPUConv1d,
+_SWAP = {torch.nn.Linear: NPULinear,
+         torch.nn.LayerNorm: norm.NPULayerNorm, torch.nn.GroupNorm: norm.NPUGroupNorm,
+         torch.nn.CrossEntropyLoss: norm.NPUCrossEntropyLoss, torch.nn.Conv2d: NPUConv2d, torch.nn.Conv1d: NPUConv1d,
          torch.nn.Conv3d: NPUConv3d, torch.nn.BatchNorm1d: NPUBatchNorm1d, torch.nn.BatchNorm2d: NPUBatchNorm2d,
          torch.nn.BatchNorm3d: NPUBatchNorm3d,
-         torch.nn.ConvTranspose2d: NPUConvTranspose2d, torch.nn.LSTM: rnn.NPULSTM, torch.nn.GRU: rnn.NPUGRU}
+         torch.nn.ConvTranspose2d: NPUConvTranspose2d, torch.nn.LSTM: rnn.NPULSTM, torch.nn.GRU: rnn.NPUGRU,
+         torch.nn.LSTMCell: rnn.NPULSTMCell, torch.nn.GRUCell: rnn.NPUGRUCell}
 _FUSABLE = (NPULinear, NPUConv2d, NPUConv1d)
 
 

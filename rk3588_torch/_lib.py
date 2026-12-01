@@ -3,8 +3,10 @@ import ctypes
 import os
 import threading
 import time
+import weakref
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+_instances = weakref.WeakSet()        # every open NPU handle, for _after_fork_in_child
 _CANDIDATES = [
     os.environ.get("RKNPU_GEMM_LIB", ""),
     os.path.join(_HERE, "librknpu_gemm.so"),
@@ -36,6 +38,19 @@ def _throttle(busy_s):
 
 # precision names -> rk_gemm_ex codes (see csrc/rknpu_gemm.h)
 PRECISIONS = {"fp16": 0, "fp16_out16": 1, "int8": 2, "fp16x3": 3, "bf16": 4}
+# element types the library reads operands as (rk_set_input_types, RK_SRC_*)
+SRC_F32, SRC_F16, SRC_BF16 = 0, 1, 2
+_ERR_NONFINITE = -2
+_ERR_UNSUPPORTED = -3
+
+
+class UnsupportedShape(RuntimeError):
+    """The library has no NPU tiling for this shape (not a hardware failure)."""
+
+
+class NonFiniteInput(Exception):
+    """A GEMM / convolution operand holds inf or NaN (only raised with check_finite=True). Not an NPU failure:
+    the caller computes the op on the CPU, which gives PyTorch's exact inf / NaN result."""
 
 
 class RkStats(ctypes.Structure):
@@ -53,6 +68,7 @@ class RkStats(ctypes.Structure):
         ("sync_us", ctypes.c_double),
         ("cache_hits", ctypes.c_int),
         ("waves", ctypes.c_int),
+        ("out_nonfinite", ctypes.c_int),
     ]
 
     def as_dict(self):
@@ -111,12 +127,30 @@ def _load():
     lib.rk_eltwise.restype = i
     lib.rk_dwconv.argtypes = [vp, i, vp, vp, vp, vp] + [i] * 12
     lib.rk_dwconv.restype = i
+    lng, flt = ctypes.c_long, ctypes.c_float
+    lib.rk_norm.argtypes = [vp, i, i] + [vp] * 9 + [lng, lng, lng, i, i, flt]
+    lib.rk_norm.restype = i
+    lib.rk_softmax_op.argtypes = [vp, i, i] + [vp] * 7 + [lng, lng, lng, flt]
+    lib.rk_softmax_op.restype = i
+    lib.rk_attention_softmax.argtypes = [vp, i, i, vp, vp, vp, vp, i, lng, lng, vp, vp, lng, lng, lng, flt, i]
+    lib.rk_attention_softmax.restype = i
+    lib.rk_cpu_matmul.argtypes = [vp, i, i, lng, lng, lng, vp, lng, vp, lng, vp, vp, lng]
+    lib.rk_cpu_matmul.restype = i
+    lib.rk_rnn_forward.argtypes = [vp, i, lng, lng, lng, vp, vp, vp, i, vp, vp, vp, vp, vp]
+    lib.rk_rnn_forward.restype = i
+    lib.rk_rnn_backward.argtypes = [vp, i, lng, lng, lng, vp, vp, vp, vp, vp, i, vp, vp, vp, vp, vp]
+    lib.rk_rnn_backward.restype = i
+    lib.rk_optim_step.argtypes = [vp, i, i] + [vp] * 10 + [i, i]
+    lib.rk_optim_step.restype = i
     lib.rk_batchnorm.argtypes = [vp, i] + [vp] * 12 + [i, i, i, ctypes.c_float]
     lib.rk_batchnorm.restype = i
     lib.rk_gemm_batched.argtypes = [vp, i, i, i, i, i, fp, i64, i64, i64, fp, i64, i64, i64, fp, i64, i64, i]
     lib.rk_gemm_batched.restype = i
     lib.rk_release.argtypes = [vp]
     lib.rk_set_max_buf_mb.argtypes = [vp, i]
+    lib.rk_set_input_types.argtypes = [vp, i, i]
+    lib.rk_set_check_finite.argtypes = [vp, i]
+    lib.rk_set_split.argtypes = [vp, i]
     lib.rk_conv2d.argtypes = [vp, i, i, i, i, i, fp, i, i, i, fp, i, i, i, i, i, i, fp, i]
     lib.rk_conv2d.restype = i
     lib.rk_conv2d_grouped.argtypes = [vp, i, i, i, i, i, fp, i, i, i, fp, i, i, i, i, i, i, fp, i, i]
@@ -148,6 +182,7 @@ class NPU:
                           "is this user in the 'video' and 'render' groups?) "
                           "Run `python -m rk3588_torch doctor` for details.")
         self.lock = threading.Lock()
+        _instances.add(self)
 
     def close(self):
         if self.ctx:
@@ -165,6 +200,56 @@ class NPU:
         with self.lock:
             return self.lib.rk_eltwise(self.ctx, int(op), int(bf16), x or None, g or None, w or None, y or None,
                                        aux or None, dw or None, int(rows), int(D), float(eps))
+
+    def _check(self, r, name):
+        if r < 0:
+            raise RuntimeError(f"rknpu {name} failed: " + self.lib.rk_last_error(self.ctx).decode())
+        return r
+
+    def norm(self, backward, bf16, x, dy, gamma, beta, y, mean, rstd, dgamma, dbeta, units, nseg, seg, elem, groups,
+             eps):
+        """LayerNorm / GroupNorm kernel (see rk_norm); pointer arguments are ints (0 = NULL)."""
+        with self.lock:
+            self._check(self.lib.rk_norm(self.ctx, int(backward), int(bf16), *(v or None for v in (
+                x, dy, gamma, beta, y, mean, rstd, dgamma, dbeta)), int(units), int(nseg), int(seg), int(elem),
+                int(groups), float(eps)), "norm")
+
+    def softmax_op(self, op, bf16, x, dy, y, target=0, scale=0, loss=0, lse=0, rows=0, D=0, ignore=-100,
+                   smooth=0.0):
+        """Softmax / log-softmax / cross-entropy kernels (see rk_softmax_op). Returns 1 if a target is out of range."""
+        with self.lock:
+            return self._check(self.lib.rk_softmax_op(self.ctx, int(op), int(bf16), *(v or None for v in (
+                x, dy, y, target, scale, loss, lse)), int(rows), int(D), int(ignore), float(smooth)), "softmax")
+
+    def attention_softmax(self, backward, bf16, s, p, dp, mask, mask_kind, msb, msl, out, ds, B, L, S, scale, causal):
+        with self.lock:
+            self._check(self.lib.rk_attention_softmax(
+                self.ctx, int(backward), int(bf16), s or None, p or None, dp or None, mask or None, int(mask_kind),
+                int(msb), int(msl), out or None, ds or None, int(B), int(L), int(S), float(scale), int(causal)),
+                "attention softmax")
+
+    def cpu_matmul(self, axpy, btype, M, N, K, a, a_stride, b, b_stride, bias, c, c_stride):
+        """Small-batch CPU matmul (see rk_cpu_matmul); pointer arguments are ints (0 = NULL)."""
+        with self.lock:
+            self._check(self.lib.rk_cpu_matmul(self.ctx, axpy, btype, M, N, K, a, a_stride, b, b_stride,
+                                               bias or None, c, c_stride), "cpu matmul")
+
+    def rnn_forward(self, cell, T, B, H, xp, w_hh, b_hh, reverse, acts, hs, cs, hns, y):
+        with self.lock:
+            self._check(self.lib.rk_rnn_forward(self.ctx, int(cell), T, B, H, xp, w_hh, b_hh or None, int(reverse),
+                                                acts, hs, cs or None, hns or None, y), "rnn forward")
+
+    def rnn_backward(self, cell, T, B, H, acts, hs, cs, hns, w_hh, reverse, dy, dh, dc, dx, dp):
+        with self.lock:
+            self._check(self.lib.rk_rnn_backward(self.ctx, int(cell), T, B, H, acts, hs, cs or None, hns or None,
+                                                 w_hh, int(reverse), dy or None, dh, dc or None, dx, dp or None),
+                        "rnn backward")
+
+    def optim_step(self, kind, n, p, g, s1, s2, sizes, bf16, first, step_size, bc2, hp, nesterov, maximize):
+        """Fused SGD / Adam / AdamW step over n tensors (see rk_optim_step); arguments are ctypes arrays."""
+        with self.lock:
+            self._check(self.lib.rk_optim_step(self.ctx, int(kind), int(n), p, g, s1, s2, sizes, bf16, first,
+                                               step_size, bc2, hp, int(nesterov), int(maximize)), "optimizer step")
 
     def batchnorm(self, op, x, g, gamma, beta, mean_in, rstd_in, y, mean, rstd, var, dgamma, dbeta, N, C, HW, eps):
         """Training-mode BatchNorm kernel (see rk_batchnorm); pointer arguments are ints (0 = NULL)."""
@@ -188,8 +273,17 @@ class NPU:
     def set_max_m_tile(self, m):
         self.lib.rk_set_max_m_tile(self.ctx, int(m))
 
-    def _call(self, fn, args, bias_ptr, relu, wkey, bgather=None):
+    def set_split(self, on):
+        """Re-tiling of calls with fewer than three NPU tasks so all three cores get work (RKNPU_SPLIT)."""
+        self.lib.rk_set_split(self.ctx, int(bool(on)))
+
+    def _call(self, fn, args, bias_ptr, relu, wkey, bgather=None, src=(0, 0), check=False):
+        """Returns True if check is set and the result holds inf / NaN."""
         with self.lock:
+            if src != (0, 0):
+                self.lib.rk_set_input_types(self.ctx, *src)
+            if check:
+                self.lib.rk_set_check_finite(self.ctx, 1)
             if bgather is not None:
                 self._bg = (ctypes.c_int * 11)(*bgather)
                 self.lib.rk_set_bgather(self.ctx, self._bg)
@@ -201,30 +295,51 @@ class NPU:
             try:
                 r = fn(self.ctx, *args)
             finally:
+                if src != (0, 0):
+                    self.lib.rk_set_input_types(self.ctx, 0, 0)
+                if check:
+                    self.lib.rk_set_check_finite(self.ctx, 0)
                 if bgather is not None:
                     self.lib.rk_set_bgather(self.ctx, None)
                 if bias_ptr or relu:
                     self.lib.rk_set_epilogue(self.ctx, None, 0)
                 if wkey:
                     self.lib.rk_set_wcache_key(self.ctx, 0)
+            if r == _ERR_NONFINITE and check:
+                raise NonFiniteInput()
+            if r == _ERR_UNSUPPORTED:
+                raise UnsupportedShape(f"rknpu {fn.__name__[3:]}: " + self.lib.rk_last_error(self.ctx).decode())
             if r != 0:
                 raise RuntimeError(f"rknpu {fn.__name__[3:]} failed: " + self.lib.rk_last_error(self.ctx).decode())
+            out_bad = False
+            if check:
+                st = RkStats()
+                self.lib.rk_get_stats(self.ctx, ctypes.byref(st))
+                out_bad = bool(st.out_nonfinite)
             _throttle(time.perf_counter() - t0)
+            return out_bad
 
     def gemm(self, batch, M, N, K, a_ptr, sa_b, sa_m, sa_k, b_ptr, sb_b, sb_k, sb_n, c_ptr, sc_b, ldc,
-             accumulate=False, precision="fp16", bias_ptr=0, relu=False, wkey=0, bgather=None):
+             accumulate=False, precision="fp16", bias_ptr=0, relu=False, wkey=0, bgather=None,
+             src=(SRC_F32, SRC_F32), check_finite=False):
         """C = A @ B (+ bias[n]) (ReLU); wkey != 0 caches B's packed form under that key. bgather =
         (C,H,W,kh,kw,sy,sx,pt,pl,oh,ow): b_ptr is a fp32 NCHW tensor x (sb_b = C*H*W) and B[b] is the im2col of
-        image b, (K = oh*ow) x (N = C*kh*kw), gathered while packing (fp16 / bf16)."""
-        self._call(self.lib.rk_gemm_batched, (PRECISIONS[precision], batch, M, N, K, a_ptr, sa_b, sa_m, sa_k,
+        image b, (K = oh*ow) x (N = C*kh*kw), gathered while packing (fp16 / bf16).
+        src = element types (SRC_*) of a and b; strides are in elements. bias and c are always fp32.
+        check_finite: raise NonFiniteInput for an inf / NaN operand and return True for a non-finite result
+        (both found while packing / unpacking)."""
+        return self._call(self.lib.rk_gemm_batched, (PRECISIONS[precision], batch, M, N, K, a_ptr, sa_b, sa_m, sa_k,
                                               b_ptr, sb_b, sb_k, sb_n, c_ptr, sc_b, ldc, 1 if accumulate else 0),
-                   bias_ptr, relu, wkey, bgather)
+                   bias_ptr, relu, wkey, bgather, tuple(src), check_finite)
 
     def conv2d(self, N, C, H, W, x_ptr, O, kh, kw, w_ptr, sy, sx, pt, pl, oh, ow, y_ptr,
-               accumulate=False, precision="fp16", groups=1, bias_ptr=0, relu=False, wkey=0):
+               accumulate=False, precision="fp16", groups=1, bias_ptr=0, relu=False, wkey=0,
+               src=(SRC_F32, SRC_F32), check_finite=False):
+        """NCHW convolution; src / check_finite as for gemm()."""
         code = PRECISIONS["bf16" if precision == "bf16" else "fp16"]
-        self._call(self.lib.rk_conv2d_grouped, (code, N, C, H, W, x_ptr, O, kh, kw, w_ptr, sy, sx, pt, pl, oh, ow,
-                                                y_ptr, 1 if accumulate else 0, groups), bias_ptr, relu, wkey)
+        return self._call(self.lib.rk_conv2d_grouped, (code, N, C, H, W, x_ptr, O, kh, kw, w_ptr, sy, sx, pt, pl, oh,
+                                                       ow, y_ptr, 1 if accumulate else 0, groups),
+                          bias_ptr, relu, wkey, None, tuple(src), check_finite)
 
     def wcache_drop(self, key):
         with self.lock:
@@ -273,6 +388,22 @@ class NPU:
 _default = None
 _default_error = None
 _default_lock = threading.Lock()
+
+
+def _after_fork_in_child():
+    """A forked child (a DataLoader worker, multiprocessing) can't use the parent's handle: the thread pool's
+    threads don't exist in the child, so the first parallel kernel would wait for them forever, and the NPU
+    buffers are shared memory, so using them would corrupt the parent's. Abandon every inherited handle
+    (without rk_close, which would try to join those threads); the child opens its own when it needs one."""
+    global _default, _default_error, _default_lock
+    for npu in list(_instances):
+        npu.ctx = None
+        npu.lock = threading.Lock()
+    _default, _default_error, _default_lock = None, None, threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 def default_npu():

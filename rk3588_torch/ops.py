@@ -22,7 +22,7 @@ from typing import Optional
 
 import torch
 
-from . import norm, wcache
+from . import im2col, norm, wcache
 from ._lib import (PRECISIONS, SRC_BF16, SRC_F16, SRC_F32, NonFiniteInput, UnsupportedShape, default_npu,
                    npu_available)
 
@@ -506,6 +506,10 @@ def attention_on_npu(L, S, E):
 def _cpu_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
     """PyTorch's own SDPA (fused flash attention on the CPU), in fp32 for bf16/fp16 inputs (the A76 has no bf16
     arithmetic, so PyTorch's low-precision path is many times slower)."""
+    from . import attn
+    r = attn.sdpa(q, k, v, attn_mask, dropout_p, is_causal, scale, enable_gqa)
+    if r is not None:
+        return r
     kw = {"scale": scale} if scale is not None else {}
     if enable_gqa:
         kw["enable_gqa"] = True
@@ -1027,18 +1031,20 @@ def _conv_weight_grad(x, g, wshape, st, pd, G, precision):
         gw = _conv_wgrad_im2col(x.float(), g, wshape, st, pd, precision)
         if gw is not None:
             return gw
-    cols = torch.nn.functional.unfold(x.float(), (kh, kw), padding=pd, stride=st)       # N, C*kh*kw, L
+    nlc = im2col.nlc(x.float(), kh, kw, (1, 1), pd, st) if G == 1 else None            # N*L, C*kh*kw
+    cols = None if nlc is not None else torch.nn.functional.unfold(x.float(), (kh, kw), padding=pd, stride=st)
     if G == 1 and (DW_MODE == "batched" or (DW_MODE == "auto" and L >= DW_MIN_L and L >= DW_RATIO * O)):
         gm = g.reshape(N, O, L)
         nb = max(1, min(N, DW_CHUNK_ELEMS // max(1, O * CK)))
         acc = None
         for i in range(0, N, nb):
-            part = torch.ops.rknpu.mm(gm[i:i + nb], cols[i:i + nb].transpose(1, 2), precision).sum(0)
+            cb = nlc.view(N, L, CK)[i:i + nb] if nlc is not None else cols[i:i + nb].transpose(1, 2)
+            part = torch.ops.rknpu.mm(gm[i:i + nb], cb, precision).sum(0)
             acc = part if acc is None else acc.add_(part)
         gw = acc
     elif G == 1:
         gm = g.reshape(N, O, L).permute(1, 0, 2).reshape(O, N * L)
-        cm = cols.permute(0, 2, 1).reshape(N * L, CK)
+        cm = nlc if nlc is not None else cols.permute(0, 2, 1).reshape(N * L, CK)
         gw = torch.ops.rknpu.mm(gm, cm, precision)
     else:
         gm = g.reshape(N, G, Og, L).permute(1, 2, 0, 3).reshape(G, Og, N * L)
@@ -1132,8 +1138,10 @@ def _conv_im2col(x, weight, bias, st, pads, dl, groups, act):
     if kh == kw == 1 and pad == (0, 0):
         a = x[:, :, ::st[0], ::st[1]][:, :, :OH, :OW].permute(0, 2, 3, 1).reshape(N * OH * OW, C)
     else:
-        cols = torch.nn.functional.unfold(x, (kh, kw), dilation=dl, padding=pad, stride=st)     # N, C*kh*kw, L
-        a = cols.transpose(1, 2).reshape(N * OH * OW, C * kh * kw)
+        a = im2col.nlc(x, kh, kw, dl, pad, st)                                                   # N*L, C*kh*kw
+        if a is None:
+            cols = torch.nn.functional.unfold(x, (kh, kw), dilation=dl, padding=pad, stride=st)  # N, C*kh*kw, L
+            a = cols.transpose(1, 2).reshape(N * OH * OW, C * kh * kw)
     y = linear(a, weight.reshape(O, -1), bias, act)                                            # N*L, O
     return y.reshape(N, OH, OW, O).permute(0, 3, 1, 2)
 

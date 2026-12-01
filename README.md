@@ -540,7 +540,8 @@ Things that had to be discovered to make this work on a current kernel/driver:
   a CPU softmax, with a full score matrix and ~5 us per task (one task per head). PyTorch 2.x's fused CPU
   flash attention was faster for every head dim up to 64 (by 10-60%, lengths 65-1024); at head dim 128
   the NPU wins. So by default attention goes to the NPU only from head dim 128 (`RKNPU_ATTENTION`); this
-  alone took GPT from 1.65x to 1.93x and ViT from 1.33x to 1.74x per training step.
+  alone took GPT from 1.65x to 1.93x and ViT from 1.33x to 1.74x per training step. The attention that stays on the CPU
+  then runs in the library's own NEON flash-attention kernel (`rk3588_torch/attn.py`) instead of PyTorch's generic one.
 * **Fused NEON kernels for the CPU's element-wise work.** With the matmuls on the NPU, a transformer step's
   GELU, SiLU and RMSNorm become a visible share of it, and PyTorch's aarch64 wheel runs them through its generic
   kernels (`CPU capability usage: DEFAULT`). `rk3588_torch.eltwise` does each forward and backward in one NEON
@@ -594,11 +595,14 @@ Things that had to be discovered to make this work on a current kernel/driver:
 | `csrc/rknpu_uapi.h` | ioctl structs matching the rknpu 0.9.8 driver |
 | `rk3588_torch/ops.py` | guarded NPU ops, custom ops with autograd, conv / conv1d / conv_transpose2d, einsum, attention |
 | `rk3588_torch/mode.py` | `npu_mode()` op router, `convert()` (with ReLU fusion), the `NPU*` modules |
+| `rk3588_torch/attn.py`, `im2col.py` | CPU flash attention and threaded im2col / col2im (C: `csrc/rknpu_attn.c`, `csrc/rknpu_im2col.c`) |
 | `rk3588_torch/norm.py`, `optim.py`, `inference.py` | fused normalization / softmax / loss kernels, fused optimizers, `optimize_for_inference()` |
 | `csrc/rknpu_norm.c`, `rknpu_optim.c` | their NEON kernels |
 | `csrc/rknpu_cpumm.c`, `rk3588_torch/fastmm.py` | small-batch NEON matmul and the LSTM / GRU recurrence |
 | `tests/test_native.py` | GEMM / conv in every dtype and layout, core re-tiling, wide convolutions, non-finite handling |
+| `tests/test_attn_cpu.py`, `tests/test_im2col_kernel.py` | CPU flash attention and im2col kernels vs PyTorch (forward, gradients, masks, routing) |
 | `tests/test_norm.py`, `tests/test_optim.py`, `tests/test_inference.py`, `tests/test_wcache.py` | the new kernels, optimizers and inference rewrite vs PyTorch; cache accounting and admission |
+| `bench/bench_attn_cpu.py`, `bench/bench_im2col.py` | the two kernels vs PyTorch at equal thread counts |
 | `bench/bench_arch.py`, `bench_engine.py`, `bench_kernels.py` | per-architecture end to end; engine A/B; CPU kernels and optimizers vs PyTorch |
 | `rk3588_torch/wcache.py` | packed-weight cache policy (when a weight counts as unchanged) |
 | `rk3588_torch/tools.py` | `compare()` and `profile()` |
@@ -678,6 +682,8 @@ experimenting:
 | `RKNPU_WCACHE_MB` | `256` | NPU memory for cached weights |
 | `RKNPU_WCACHE_POLICY` | `scan` | `scan`: keep a stable subset when the weights don't fit; `lru`: plain least-recently-used |
 | `RKNPU_SPLIT` | `1` | re-tile GEMMs with fewer than three NPU tasks so all three cores work (`RKNPU_SPLIT_MIN_MACS`, 4M: smallest GEMM re-tiled) |
+| `RKNPU_ATTN_CPU` | `1` | the library's NEON flash-attention kernel (forward + backward, causal / additive / boolean masks, GQA, fp32 compute) for attention that stays off the NPU, i.e. head dim below 128 (`RKNPU_ATTN_CPU_MIN`: smallest B*L*S*E, 1 << 20). 1.7-2.1x PyTorch's CPU flash attention on 3 threads for transformer-sized problems, parity on small ones |
+| `RKNPU_IM2COL_KERNEL` | `1` | threaded im2col / col2im for the convolutions that run as unfold + GEMM and for the weight gradient (`RKNPU_IM2COL_KERNEL_MIN`: smallest matrix, 65536 elements). 4-6x PyTorch's unfold + transpose + fold at equal thread counts |
 | `RKNPU_NORM` | `1` | fused LayerNorm / GroupNorm / softmax / cross-entropy / attention-softmax kernels (`RKNPU_NORM_MIN` overrides the per-op size thresholds) |
 | `RKNPU_OPTIM` | `1` | `0`: `rk3588_torch.optim` classes run PyTorch's own step |
 | `RKNPU_CPUMM` | `1` | `0`: no NEON small-batch matmul; `RKNPU_CPUMM_MAX_ROWS` (64) is the most fp32 rows it takes |

@@ -2910,5 +2910,7 @@ int rk_conv2d(rk_ctx *ctx, int prec, int N, int C, int H, int W, const float *x,
 #include "rknpu_dwconv.c"
 #include "rknpu_bnorm.c"
 #include "rknpu_norm.c"
+#include "rknpu_attn.c"
+#include "rknpu_im2col.c"
 #include "rknpu_cpumm.c"
 #include "rknpu_optim.c"

@@ -134,6 +134,10 @@ def _load():
     lib.rk_softmax_op.restype = i
     lib.rk_attention_softmax.argtypes = [vp, i, i, vp, vp, vp, vp, i, lng, lng, vp, vp, lng, lng, lng, flt, i]
     lib.rk_attention_softmax.restype = i
+    lib.rk_attention.argtypes = [vp, i] + [vp] * 5 + [lng, i, flt] + [vp] * 6 + [lng] * 5
+    lib.rk_attention.restype = i
+    lib.rk_im2col.argtypes = [vp, i, vp, vp] + [lng] * 14
+    lib.rk_im2col.restype = i
     lib.rk_cpu_matmul.argtypes = [vp, i, i, lng, lng, lng, vp, lng, vp, lng, vp, vp, lng]
     lib.rk_cpu_matmul.restype = i
     lib.rk_rnn_forward.argtypes = [vp, i, lng, lng, lng, vp, vp, vp, i, vp, vp, vp, vp, vp]
@@ -227,6 +231,20 @@ class NPU:
                 self.ctx, int(backward), int(bf16), s or None, p or None, dp or None, mask or None, int(mask_kind),
                 int(msb), int(msl), out or None, ds or None, int(B), int(L), int(S), float(scale), int(causal)),
                 "attention softmax")
+
+    def attention(self, backward, q, k, v, mask, moff, mrs, causal, scale, out, lse, dout, dq, dk, dv, B, L, S, E, Ev):
+        """CPU flash attention, forward or backward (see rk_attention); pointer arguments are ints (0 = NULL)."""
+        with self.lock:
+            self._check(self.lib.rk_attention(
+                self.ctx, int(backward), q, k, v, mask or None, moff or None, int(mrs), int(causal), float(scale),
+                out, lse, dout or None, dq or None, dk or None, dv or None, int(B), int(L), int(S), int(E), int(Ev)),
+                "attention")
+
+    def im2col(self, backward, src, dst, N, C, H, W, kh, kw, sy, sx, pt, pl, dy, dx, OH, OW):
+        """Threaded im2col (backward=0: x -> (N*OH*OW, C*kh*kw)) or its adjoint col2im (see rk_im2col)."""
+        with self.lock:
+            self._check(self.lib.rk_im2col(self.ctx, int(backward), src, dst, N, C, H, W, kh, kw, sy, sx, pt, pl, dy,
+                                           dx, OH, OW), "im2col")
 
     def cpu_matmul(self, axpy, btype, M, N, K, a, a_stride, b, b_stride, bias, c, c_stride):
         """Small-batch CPU matmul (see rk_cpu_matmul); pointer arguments are ints (0 = NULL)."""

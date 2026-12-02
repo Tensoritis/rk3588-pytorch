@@ -1115,6 +1115,8 @@ def _conv_native(x, weight, bias, st, pd, groups, act):
     return torch.ops.rknpu.conv2d(x, weight, bias, list(st), list(pd), groups, act or "none", _precision, "conv.w")
 
 
+# RKNPU_SMALL_CONV=1 sends sub-threshold convolutions through the op anyway (testing the NPU path on tiny shapes)
+_FORCE_SMALL_CONV = os.environ.get("RKNPU_SMALL_CONV", "0") == "1"
 # largest zero padding left to the NPU's own padding logic (see conv(); RKNPU_HW_PAD_MAX overrides)
 HW_PAD_MAX = int(os.environ.get("RKNPU_HW_PAD_MAX", "1"))
 # im2col fallback: biggest unfolded input (elements) it will build
@@ -1179,6 +1181,10 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1, act=
     OW = (W + l + r - dl[1] * (kw - 1) - 1) // st[1] + 1
     big = OH >= 1 and OW >= 1 and N * weight.shape[0] * weight.shape[1] * kh * kw * OH * OW >= threshold()
     y = None
+    if not big and OH >= 1 and OW >= 1 and not _FORCE_SMALL_CONV:
+        # Too small for the NPU to pay: leave it to PyTorch's own convolution (oneDNN forward and backward).
+        # Running it through the custom op would only swap oneDNN's backward for the library's im2col one.
+        return None
     if dl == (1, 1) and sym:
         y = _conv_native(x, weight, bias, st, (t, l), groups, act)
     elif big:

@@ -22,7 +22,7 @@ from typing import Optional
 
 import torch
 
-from . import im2col, norm, wcache
+from . import im2col, norm, tensorops, wcache
 from ._lib import (PRECISIONS, SRC_BF16, SRC_F16, SRC_F32, NonFiniteInput, UnsupportedShape, default_npu,
                    npu_available)
 
@@ -412,7 +412,8 @@ def _linear_backward(ctx, g):
     if ctx.needs_input_grad[1]:
         gw = torch.ops.rknpu.mm(g.t(), x, ctx.precision).to(w.dtype)                # dW = dY^T @ X, W's layout
     if ctx.has_bias and ctx.needs_input_grad[2]:
-        gb = g.sum(0).to(ctx.bias_dtype)
+        gb = tensorops.sum_rows(g)
+        gb = (g.sum(0) if gb is None else gb).to(ctx.bias_dtype)
     return gx, gw, gb, None, None
 
 
@@ -1075,7 +1076,9 @@ def _conv_backward(ctx, g):
                 gd[:, :, :(g.shape[2] - 1) * sy + 1:sy, :(g.shape[3] - 1) * sx + 1:sx] = g
             else:
                 gd = g
-            wr = w.reshape(G, Og, Cg, kh, kw).transpose(1, 2).reshape(G * Cg, Og, kh, kw).flip(2, 3).contiguous()
+            wr = tensorops.flip_weight(w, G)
+            if wr is None:
+                wr = w.reshape(G, Og, Cg, kh, kw).transpose(1, 2).reshape(G * Cg, Og, kh, kw).flip(2, 3).contiguous()
             gx = torch.ops.rknpu.conv2d(gd, wr, None, [1, 1], [kh - 1 - pt, kw - 1 - pl], G, "none", ctx.precision)
         else:
             gx = torch.nn.grad.conv2d_input(x.shape, w.float(), g, stride=(sy, sx), padding=(pt, pl), groups=G)
@@ -1083,7 +1086,8 @@ def _conv_backward(ctx, g):
     if ctx.needs_input_grad[1]:
         gw = _conv_weight_grad(x, g, w.shape, (sy, sx), (pt, pl), G, ctx.precision).to(w.dtype)
     if ctx.has_bias and ctx.needs_input_grad[2]:
-        gb = g.sum((0, 2, 3)).to(ctx.bias_dtype)
+        gb = tensorops.sum_nchw(g)
+        gb = (g.sum((0, 2, 3)) if gb is None else gb).to(ctx.bias_dtype)
     return gx, gw, gb, None, None, None, None, None, None
 
 

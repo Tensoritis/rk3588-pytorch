@@ -138,6 +138,14 @@ def _load():
     lib.rk_attention.restype = i
     lib.rk_im2col.argtypes = [vp, i, vp, vp] + [lng] * 14
     lib.rk_im2col.restype = i
+    lib.rk_sum_rows.argtypes = [vp, vp, vp, lng, lng]
+    lib.rk_sum_rows.restype = i
+    lib.rk_sum_nchw.argtypes = [vp, vp, vp, lng, lng, lng]
+    lib.rk_sum_nchw.restype = i
+    lib.rk_maxpool2d.argtypes = [vp, i, vp, vp, vp] + [lng] * 13
+    lib.rk_maxpool2d.restype = i
+    lib.rk_wflip.argtypes = [vp, vp, vp] + [lng] * 5
+    lib.rk_wflip.restype = i
     lib.rk_cpu_matmul.argtypes = [vp, i, i, lng, lng, lng, vp, lng, vp, lng, vp, vp, lng]
     lib.rk_cpu_matmul.restype = i
     lib.rk_rnn_forward.argtypes = [vp, i, lng, lng, lng, vp, vp, vp, i, vp, vp, vp, vp, vp]
@@ -245,6 +253,27 @@ class NPU:
         with self.lock:
             self._check(self.lib.rk_im2col(self.ctx, int(backward), src, dst, N, C, H, W, kh, kw, sy, sx, pt, pl, dy,
                                            dx, OH, OW), "im2col")
+
+    def sum_rows(self, x, out, M, N):
+        """out[n] = sum_m x[m, n] for an fp32 (M, N) matrix (see rk_sum_rows)."""
+        with self.lock:
+            self._check(self.lib.rk_sum_rows(self.ctx, x, out, M, N), "sum rows")
+
+    def sum_nchw(self, x, out, N, C, HW):
+        """out[c] = sum of x[:, c] for an fp32 NCHW tensor (see rk_sum_nchw)."""
+        with self.lock:
+            self._check(self.lib.rk_sum_nchw(self.ctx, x, out, N, C, HW), "sum nchw")
+
+    def maxpool2d(self, backward, src, dst, code, NC, H, W, OH, OW, kh, kw, sy, sx, pt, pl, dly, dlx):
+        """max_pool2d forward / backward over NC planes (see rk_maxpool2d)."""
+        with self.lock:
+            self._check(self.lib.rk_maxpool2d(self.ctx, int(backward), src, dst, code, NC, H, W, OH, OW, kh, kw, sy, sx,
+                                              pt, pl, dly, dlx), "maxpool2d")
+
+    def wflip(self, w, out, G, Og, Cg, kh, kw):
+        """Backward-data weight: transpose in/out channels per group and flip the taps (see rk_wflip)."""
+        with self.lock:
+            self._check(self.lib.rk_wflip(self.ctx, w, out, G, Og, Cg, kh, kw), "wflip")
 
     def cpu_matmul(self, axpy, btype, M, N, K, a, a_stride, b, b_stride, bias, c, c_stride):
         """Small-batch CPU matmul (see rk_cpu_matmul); pointer arguments are ints (0 = NULL)."""

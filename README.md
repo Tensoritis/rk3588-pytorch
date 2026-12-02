@@ -43,6 +43,7 @@ optimizer.step()                       # everything else stays on the CPU
 | 🧠 **All three NPU cores** | work is split across cores automatically |
 | 🧱 **Linear, conv, attention** | `Linear`, native NPU `Conv1d`/`Conv2d`/`Conv3d`/`ConvTranspose2d` (incl. grouped, dilated, all padding modes), n-ary `einsum` (with `...`), fused NEON `BatchNorm`, attention, `nn.MultiheadAttention` / `nn.Transformer*`, `bmm`, `torch.compile` |
 | 🧪 **17 architectures tested** | GPT, Llama-style (RoPE, GQA, SwiGLU), ViT, BERT, seq2seq Transformer, ResNet-18, MobileNet, UNet, DCGAN, TCN, LSTM/GRU, VAE, DLRM, GNN, CLIP-style: all train with CPU-matching gradients (`tests/test_zoo.py`) |
+| ✂️ **Tensor-op kernels** | NEON `max_pool2d` (forward + backward, one byte per output instead of int64 indices), bias-gradient sums and the conv backward-data weight flip (`rk3588_torch/tensorops.py`): ResNet-18 train step 1.10x in an interleaved A/B on the board, `RKNPU_TENSOROPS=0` turns them off |
 | 🪶 **Depthwise conv** | NEON CPU kernels replace PyTorch's slow depthwise backward: MobileNet 1.50x → 2.23x |
 | 💬 **Token-by-token and batch-1 speed** | a NEON kernel for small-batch matmuls (fp32, bf16, fp16): LLM decoding 2.3x (bf16: 6x) faster than plain PyTorch |
 | 🔁 **LSTM / GRU** | under `npu_mode()` or after `convert()`: native recurrence, forward and backward, plus the cells; a Conv1d + GRU model trains 3.4x and infers about 6-7x faster than plain PyTorch |

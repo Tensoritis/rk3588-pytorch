@@ -20,7 +20,7 @@ import torch
 import torch.nn.functional as F
 from torch.overrides import TorchFunctionMode
 
-from . import attn, bnorm, eltwise, fastmm, norm, ops, rnn
+from . import attn, bnorm, eltwise, fastmm, norm, ops, rnn, tensorops
 
 _MM_FUNCS = {torch.mm, torch.Tensor.mm, torch.matmul, torch.Tensor.matmul, torch.Tensor.__matmul__}
 _BMM_FUNCS = {torch.bmm, torch.Tensor.bmm}
@@ -80,6 +80,9 @@ def _bound(sig, impl):
 
 _REQUIRED = object()
 _R = _REQUIRED
+
+_MAX_POOL = _bound([("input", _R), ("kernel_size", _R), ("stride", None), ("padding", 0), ("dilation", 1),
+                    ("ceil_mode", False), ("return_indices", False)], tensorops.max_pool2d)
 
 
 _RNN_FUNCS = {torch.lstm: (rnn.functional_rnn, "lstm"), torch.gru: (rnn.functional_rnn, "gru"),
@@ -165,7 +168,7 @@ def _upcast_call(func, args, kwargs, force=False):
 _BACKWARD_FUNCS = (torch.Tensor.backward, torch.autograd.backward)
 # every function NPUMode does something with; all others go straight through
 _ROUTED = frozenset(set(_BACKWARD_FUNCS) | _UPCAST_FUNCS | set(_NORM) | _RELU | set(_ELTWISE)
-                    | {F.batch_norm, F.multi_head_attention_forward, F.conv1d, F.conv2d, F.conv3d,
+                    | {F.batch_norm, F.max_pool2d, F.multi_head_attention_forward, F.conv1d, F.conv2d, F.conv3d,
                        F.conv_transpose2d} | set(_RNN_FUNCS))
 _bw = threading.local()
 _orig_engine_run = None
@@ -271,6 +274,8 @@ class NPUMode(TorchFunctionMode):
             return impl(cell, args, kwargs) if rnn.ROUTE else None
         if func in _ELTWISE and eltwise.ENABLED:
             return _ELTWISE[func](args, kwargs)
+        if func is F.max_pool2d:
+            return _MAX_POOL(args, kwargs) if tensorops.ENABLED else None
         if func is F.batch_norm and bnorm.ENABLED:
             try:
                 a = _BN_SIG.bind(*args, **kwargs).arguments

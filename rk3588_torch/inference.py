@@ -84,7 +84,7 @@ class _Trace(TorchFunctionMode):
         self.calls = {}         # layer name -> [(output id, input ndim)]
         self.stack = []         # modules currently executing
         self.bn_calls = {}      # bn name -> [input id]
-        self.relu_calls = {}    # relu module name -> [input id]
+        self.relu_calls = {}    # relu module name -> [(input id, input was a tracked layer output)]
         self.overwritten = {}   # id(tensor) -> uses of the value an in-place ReLU then replaced
         self.names = {m: n for n, m in model.named_modules()}
 
@@ -124,7 +124,9 @@ class _Trace(TorchFunctionMode):
             if _is_bn(m) and args:
                 self.bn_calls.setdefault(name, []).append(id(args[0]))
             if type(m) is torch.nn.ReLU and args:
-                self.relu_calls.setdefault(name, []).append(id(args[0]))
+                # an id only identifies a tensor while that tensor is alive: untracked inputs (a residual sum, ...)
+                # are freed after the call and their ids get reused by later tracked outputs
+                self.relu_calls.setdefault(name, []).append((id(args[0]), id(args[0]) in self.uses))
             self.stack.append(name)
         return hook
 
@@ -279,7 +281,7 @@ def _fuse_traced_relu(model, tr):
         relu = modules.get(name)
         if type(relu) is not torch.nn.ReLU or relu._forward_hooks or relu._forward_pre_hooks:
             continue
-        hit = [i in fused_outputs for i in inputs]
+        hit = [tracked and i in fused_outputs for i, tracked in inputs]
         if all(hit):
             _set_module(model, name, _mode._FusedReLU())
         elif any(hit):

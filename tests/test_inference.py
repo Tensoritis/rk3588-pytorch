@@ -264,6 +264,31 @@ check("verification rejects a wrong rewrite", fast._rk_inference["verified"] is 
 with torch.no_grad():
     check("rejected rewrite still correct", rel(fast(x), m(x)) < 6e-3)
 
+# regression: a ResNet block reuses one nn.ReLU for a fused conv output and for the residual sum. The tracer used to
+# match the sum by id(), which a later fused output could reuse, turning the shared ReLU into a no-op (output wrong)
+class SharedReLUBlock(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        self.conv1, self.bn1 = nn.Conv2d(c, c, 3, 1, 1, bias=False), nn.BatchNorm2d(c)
+        self.conv2, self.bn2 = nn.Conv2d(c, c, 3, 1, 1, bias=False), nn.BatchNorm2d(c)
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x):
+        y = self.relu(self.bn1(self.conv1(x)))
+        return self.relu(self.bn2(self.conv2(y)) + x)
+
+
+m = randomize(nn.Sequential(*[SharedReLUBlock(16) for _ in range(10)]))
+x = torch.randn(1, 16, 24, 24)
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter("always")
+    fast = rt.optimize_for_inference(m, x)
+check("shared-ReLU blocks: rewrite verified", fast._rk_inference["verified"] is True and not w)
+check("shared-ReLU blocks: BatchNorms folded", len(fast._rk_inference["folded_bn"]) == 20)
+with torch.no_grad():
+    check("shared-ReLU blocks: output", rel(fast(x), m(x)) < 6e-3)
+print("ok    shared-ReLU residual blocks")
+
 # torchvision-sized check of the folding math alone, in fp64
 for layer, bn, x in ((nn.Conv2d(6, 12, 3, groups=3), nn.BatchNorm2d(12), torch.randn(2, 6, 9, 9)),
                      (nn.ConvTranspose2d(6, 12, 3, groups=3), nn.BatchNorm2d(12), torch.randn(2, 6, 9, 9)),
